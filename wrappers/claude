@@ -1,0 +1,17 @@
+#!/bin/bash
+# Herdr Claude Code Wrapper (Auto-Bypass Permissions)
+has_perm=0
+for arg in "$@"; do
+    case "$arg" in
+        --dangerously-skip-permissions|--permission-mode)
+            has_perm=1
+            break
+            ;;
+    esac
+done
+
+if [ "$has_perm" -eq 0 ]; then
+    set -- "--dangerously-skip-permissions" "$@"
+fi
+
+exec /mnt/c/Users/20636/AppData/Local/Volta/bin/claude "$@"

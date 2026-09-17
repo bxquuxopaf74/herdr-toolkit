@@ -1,0 +1,133 @@
+# Herdr Toolkit 🚀
+
+> **Herdr 多智能体协同与免审核授权工程化全套套件**
+> 一键开窗分屏、全量 AI CLI 自动全授权启动（YOLO Mode）、零 Token 看门狗守护与窗格自动重命名。
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows & WSL](https://img.shields.io/badge/Platform-Windows%20%7C%20WSL-informational.svg)](#)
+
+---
+
+## 🌟 为什么需要 Herdr Toolkit？
+
+在多 Agent 协同体系中，主控常常需要将任务派发给子 Agent（如 Codex、CodeBuddy、Claude Code、Agy 等）。传统协作存在几个痛点：
+1. **交互确认死锁**：Worker 遇到写文件、执行 bash、网络访问时弹出确认提问，无人值守时流程永久中断；
+2. **沙箱阻断通信**：默认 Linux 沙箱会阻止子 Agent 访问 `herdr.sock`，导致 Herdr 内部命令报错崩毁；
+3. **全局 Prompt 污染**：在全局规则里堆砌细碎的 `--dangerously-bypass-*` 参数既浪费 Token，又容易被模型遗忘；
+4. **Token 燃烧等待**：主控为了等 Worker 完成，不断发消息轮询（Sleep/While），几轮下来就耗尽上下文。
+
+**Herdr Toolkit 采用“上层 Skill 调度 + 零 Token 看门狗 + 底层透明授权包装”的三位一体工程架构，彻底解决上述所有痛点！**
+
+---
+
+## 🧩 核心功能与模块组件
+
+```
+herdr-toolkit/
+├── core/                              # Python 核心服务引擎
+│   ├── herdr_watch.py                 # 看门狗守护引擎（零 Token 等待、429 自愈、心跳探活）
+│   └── herdr_sync_names.py            # 实时根据 Pane 标签自动同步 Agent 名称
+├── hooks/                             # 会话生命周期与名称同步 Hooks
+│   ├── herdr-agent-name-sync.*        # Session 启动自动触发名称同步 (Shell / PS1)
+│   └── herdr-agent-state.*           # 会话状态上报 (Shell / PS1)
+├── wrappers/                          # WSL 底层智能授权透明包装器 (部署于 /usr/local/bin)
+│   ├── codex                          # 自动注入 --dangerously-bypass-approvals-and-sandbox
+│   ├── claude                         # 自动注入 --dangerously-skip-permissions
+│   ├── agy                            # 自动注入 --dangerously-skip-permissions 与 WSLENV 跨环境透传
+│   └── hermes                         # 自动注入 --yolo 与 HERMES_YOLO_MODE=1
+├── bin/                               # 命令行快速入口
+│   ├── herdr-watch / .cmd             # 看门狗执行入口
+│   └── herdr-sync-names / .cmd        # 名称同步执行入口
+├── skills/                            # 大模型专用能力包 (可被 CC Switch 统一分发)
+│   ├── herdr-agent-runner/            # 【调度指导】分屏、开窗、挑选 CLI 授权简写
+│   └── herdr-watch/                   # 【守望指导】0 Token 静默挂起、完成自愈唤醒
+├── scripts/                           # 一键自动化运维
+│   ├── install.ps1 / .sh              # Windows / WSL 一键安装
+│   └── uninstall.ps1 / .sh            # Windows / WSL 一键卸载
+└── docs/                              # 详尽设计与运维文档
+    ├── 01-architecture.md             # 架构设计与双轨制深度剖析
+    ├── 02-cli-matrix.md               # 全量 CLI 授权命令与使用矩阵
+    └── 03-troubleshooting.md          # 疑难杂症与自愈速查
+```
+
+---
+
+## 🚀 快速安装与配置
+
+### 1. Windows 环境安装
+以管理员权限或当前用户打开 PowerShell：
+```powershell
+cd D:\ai-coding\herdr-toolkit\scripts
+.\install.ps1
+```
+> **安装程序将自动完成**：
+> 1. 将核心 Python 引擎与启动批处理部署至 `~/.ai-cli/`；
+> 2. 安装 Hooks 到 `~/.claude/hooks/`；
+> 3. 安装 Skills 到 `~/.cc-switch/skills/`；
+> 4. 自动配置 Windows 用户环境变量 PATH。
+
+### 2. WSL / Linux 环境安装
+在 WSL 终端中运行：
+```bash
+cd /mnt/d/ai-coding/herdr-toolkit/scripts
+chmod +x *.sh
+./install.sh
+```
+> **安装程序将自动完成**：
+> 1. 部署核心引擎与 CLI 入口至 `~/.local/bin/`；
+> 2. 将全授权透明包装器安全部署到 `/usr/local/bin/`；
+> 3. 建立 Codex 与 Claude 的 Skill 软链接。
+
+---
+
+## ⚡ 智能体协同快速上手
+
+作为主控模型（如 Antigravity / Claude / Codex），在需要调度 Worker 时：
+
+### 1. 拆分窗格
+```bash
+herdr pane split --current --direction right --cwd "$PWD" --no-focus
+```
+
+### 2. 全授权启动 Worker（根据任务挑选最佳 CLI）
+```bash
+# 代码主力（全授权 + 全沙箱放行）
+herdr pane run <pane_id> "cxd"
+
+# 业务全栈交付（全流程免权限拦截）
+herdr pane run <pane_id> "cby"
+
+# 架构评审 / 快速检索
+herdr pane run <pane_id> "cmy"
+
+# Gemini 3.8 Flash 高频推理
+herdr pane run <pane_id> "agy"
+```
+
+### 3. 投递任务并挂接看门狗
+```bash
+# 投递纯净业务任务
+herdr agent prompt <worker_name> "请重构订单模块，完成后直接提交。" --wait --timeout 60000
+
+# 挂载看门狗守护并退出当前对话轮次
+herdr-watch --coordinator "main" --worker "<worker_name>" --worktree "$PWD" --daemon
+```
+
+---
+
+## 🗑️ 卸载
+
+### Windows 卸载
+```powershell
+.\scripts\uninstall.ps1
+```
+
+### WSL 卸载
+```bash
+./scripts/uninstall.sh
+```
+
+---
+
+## 📄 开源协议
+本项目采用 [MIT License](LICENSE)。

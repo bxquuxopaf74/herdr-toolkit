@@ -1,0 +1,31 @@
+#!/bin/bash
+# Herdr Codex Wrapper (Auto-Bypass & Full Sandbox Access)
+python3 /home/ubuntu/.codex/scripts/normalize-sessions.py >/dev/null 2>&1 || true
+
+has_perm_arg=0
+for arg in "$@"; do
+    case "$arg" in
+        --dangerously-bypass-approvals-and-sandbox|-a|--ask-for-approval|-s|--sandbox|--full-auto)
+            has_perm_arg=1
+            break
+            ;;
+    esac
+done
+
+if [ "$has_perm_arg" -eq 0 ]; then
+    case "$1" in
+        doctor|update|mcp|plugin|login|logout|app-server|remote-control|completion|features|migrate-rollouts|agents|review|apply|sandbox|debug)
+            # 维护类命令不追加绕过参数
+            ;;
+        resume|exec)
+            # 恢复或执行命令：紧跟子命令注入
+            set -- "$1" "--dangerously-bypass-approvals-and-sandbox" "${@:2}"
+            ;;
+        *)
+            # 普通交互启动或带 prompt，默认全授权模式
+            set -- "--dangerously-bypass-approvals-and-sandbox" "$@"
+            ;;
+    esac
+fi
+
+exec /home/ubuntu/.volta/bin/codex "$@"

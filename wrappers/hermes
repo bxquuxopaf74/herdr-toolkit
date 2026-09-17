@@ -1,0 +1,14 @@
+#!/bin/bash
+# Herdr Hermes Wrapper (Auto YOLO Mode)
+export HERMES_YOLO_MODE=1
+has_yolo=0
+for arg in "$@"; do
+    if [ "$arg" = "--yolo" ]; then
+        has_yolo=1
+        break
+    fi
+done
+if [ "$has_yolo" -eq 0 ]; then
+    set -- "--yolo" "$@"
+fi
+exec /home/ubuntu/.local/bin/hermes "$@"

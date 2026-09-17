@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/../core/herdr_watch.py" ]; then
+    exec python3 "$SCRIPT_DIR/../core/herdr_watch.py" "$@"
+elif [ -f "$SCRIPT_DIR/../tools/herdr_watch.py" ]; then
+    exec python3 "$SCRIPT_DIR/../tools/herdr_watch.py" "$@"
+else
+    exec python3 "/mnt/c/Users/20636/.ai-cli/tools/herdr_watch.py" "$@"
+fi

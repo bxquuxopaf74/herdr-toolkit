@@ -1,0 +1,4 @@
+interface:
+  display_name: "Herdr Watchdog"
+  short_description: "Delegate tasks to worker agents with zero-polling async watchdog"
+  default_prompt: "Dispatch a long-running task to a worker agent, start herdr-watch in daemon mode, and immediately suspend polling."

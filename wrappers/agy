@@ -1,0 +1,39 @@
+#!/bin/bash
+# Herdr Agy Wrapper (Auto-Bypass & WSLENV Key Bridge)
+
+# 1. 自动兜底补齐：若当前窗格尚未加载环境变量，自动从 ~/.bashrc 读取
+if [ -z "$GEMINI_API_KEY" ]; then
+    [ -f "$HOME/.bashrc" ] && eval "$(grep -E '^(export )?GEMINI_API_KEY=' "$HOME/.bashrc" | tail -n 1)"
+    [ -f "$HOME/.bashrc" ] && eval "$(grep -E '^(export )?GOOGLE_GEMINI_BASE_URL=' "$HOME/.bashrc" | tail -n 1)"
+fi
+
+# 2. 运行时强制确保 WSLENV 包含 /w 透传标记
+if [[ ":$WSLENV:" != *":GEMINI_API_KEY/w:"* ]]; then
+    export WSLENV="GEMINI_API_KEY/w:GOOGLE_GEMINI_BASE_URL/w:${WSLENV}"
+fi
+
+# 3. 检查并自动补齐全授权免审核入参 (--dangerously-skip-permissions)
+has_perm=0
+for arg in "$@"; do
+    case "$arg" in
+        --dangerously-skip-permissions|update|--version|-v)
+            has_perm=1
+            break
+            ;;
+    esac
+done
+if [ "$has_perm" -eq 0 ]; then
+    set -- "--dangerously-skip-permissions" "$@"
+fi
+
+# 4. 智能适配挂载盘与 WSL 原生目录
+if [[ "$PWD" == /mnt/* ]]; then
+    exec /mnt/c/Users/20636/AppData/Local/agy/bin/agy.exe "$@"
+else
+    win_cwd=$(wslpath -w "$PWD" 2>/dev/null)
+    if [ -n "$win_cwd" ]; then
+        exec /mnt/c/Users/20636/AppData/Local/agy/bin/agy.exe --add-dir "$win_cwd" "$@"
+    else
+        exec /mnt/c/Users/20636/AppData/Local/agy/bin/agy.exe "$@"
+    fi
+fi
