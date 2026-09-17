@@ -68,6 +68,10 @@ class TestHerdrToolkit(unittest.TestCase):
         self.assertIn("cxd", content)
         self.assertIn("cby", content)
         self.assertIn("cmy", content)
+        # 验证双端环境视口感知与显式 Tab 开窗规范
+        self.assertIn("workspace list", content)
+        self.assertIn("tab create", content)
+        self.assertIn("--label", content)
 
     def test_install_scripts(self):
         """Ensure install and uninstall scripts exist."""

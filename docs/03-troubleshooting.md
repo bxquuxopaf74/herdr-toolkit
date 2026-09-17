@@ -63,3 +63,34 @@ Herdr 看门狗 `herdr_watch.py` 内部实现了针对各主流模型（Claude�
 ### 解决办法
 1. 会话启动时，`~/.claude/hooks/herdr-agent-name-sync.sh` 会自动触发重命名；
 2. 手动执行 `herdr-sync-names` 命令，脚本将批量扫描并比对，一键将 Pane 标签同步至 Agent 注册表。
+
+---
+
+## 5. 前台开窗不可见：用户界面没有任何新窗口或标签
+
+### 现象
+主控报告已经成功开窗并在后台运行了 Worker Agent，但人类用户在面前的终端界面中完全看不到任何新标签页或分屏，只有最初的窗口。
+
+### 根因：Windows 与 WSL 双 Herdr 实例隔离
+在 Windows 与 WSL 共存的机器上，Windows 宿主与 WSL 内部可以分别运行两套完全独立的 Herdr Server：
+- Windows 实例：监听命名管道或 Windows 本地 Socket；
+- WSL 实例：监听 Linux 原生 Unix Domain Socket（如 `~/.local/share/herdr/herdr.sock`）。
+
+如果主控在 Windows PowerShell 下直接调用了 `herdr`，创建的 Tab/Pane 均属于 Windows Herdr 实例；而如果人类用户此时正通过 Windows Terminal 打开 WSL 并在其内部运行 Herdr 客户端，两端数据互不相通，导致前台没有任何视觉变化。
+
+### 解决办法
+1. **双端探针排查**：
+   ```bash
+   # Windows 探针
+   herdr workspace list
+   # WSL 探针
+   wsl -e bash -ic 'herdr workspace list'
+   ```
+2. **锁定前台活跃实例**：
+   观察返回结果中 `focused: true` 以及 `label` 与当前项目相匹配的工作区。
+3. **切换至对应执行通道**：
+   - 若用户的界面在 WSL，主控后续所有命令必须前置 `wsl -e bash -ic "herdr ..."`；
+   - 若用户的界面在 Windows，则走原生 PowerShell。
+4. **优先使用显式标签页（`tab create --label`）**：
+   对于竞技、测试或需要用户检查的任务，严禁仅做隐形分屏，必须创建带 `--label` 的独立 Tab，确保用户终端顶部即时渲染出清晰的标签卡。
+

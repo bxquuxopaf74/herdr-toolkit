@@ -13,14 +13,15 @@ Herdr Toolkit 提出了**“上层 Skill 引导 + 底层透明包装兜底”**�
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │ 上层：LLM 语义调度层 (Skills 驱动)                           │
-│ • herdr-agent-runner：指导主控感知拓扑、分屏开窗、选择授权简写 │
+│ • herdr-agent-runner：双端视口自省、显式Tab开窗、全授权简写     │
 │ • herdr-watch：指导主控投递任务后挂载看门狗，立即交接静默挂起   │
 └──────────────────────────────┬──────────────────────────────┘
-                               │ 执行命令 (如 herdr pane run p1 "cxd")
+                               │ 执行命令 (如 herdr tab create / run "cxd")
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
-│ 运行层：Herdr 多窗格终端与环境管理                           │
-│ • Socket 控制 API (/home/ubuntu/.config/herdr/herdr.sock)   │
+│ 运行层：Herdr 双端终端与环境管理 (Windows ↔ WSL)              │
+│ • 双端视口感知探针 (workspace list 指纹比对与通道绑定)         │
+│ • Socket 控制 API (Win NamedPipe / WSL Unix Domain Socket)   │
 │ • 会话生命周期状态上报 (herdr-agent-state Hooks)             │
 │ • 窗格名称自动同步 (herdr_sync_names 引擎)                   │
 └──────────────────────────────┬──────────────────────────────┘
@@ -36,10 +37,11 @@ Herdr Toolkit 提出了**“上层 Skill 引导 + 底层透明包装兜底”**�
 ```
 
 ### 1. 上层：Skills 语义驱动
-- **`herdr-agent-runner`**：作为大模型的专属行动指南，告知主控如何通过 `herdr pane split` 优雅拆分窗格，如何通过 `cxd`、`cby`、`cmy` 等标准别名以全授权模式拉起 Worker。
+- **`herdr-agent-runner`**：作为大模型的专属行动指南，首先通过双端工作区探针感知用户视口（Windows vs. WSL），确定执行通道；对于展示与竞赛任务优先通过 `herdr tab create --label` 显式开窗；通过 `cxd`、`cby`、`cmy`、`piy` 等标准别名以全授权模式拉起 Worker。
 - **`herdr-watch`**：任务投递后的闭环守护，防止主控在大模型循环轮询（While/Sleep）中烧光 Token。
 
-### 2. 运行层：自动化 Hooks 与名称同步
+### 2. 运行层：自动化 Hooks、视口感知与名称同步
+- **Dual-Instance Viewport Probe**：在跨系统环境中比对两端 Herdr Server 的活跃 Workspace 焦点与项目指纹，杜绝向未附着界面的后台实例盲发指令。
 - **Session Lifecycle Hooks**：监听智能体的 `SessionStart` / `Stop` 事件，上报当前会话 ID 与状态至 Herdr Server。
 - **Name Sync Engine (`herdr_sync_names.py`)**：实时扫描所有活动窗格，提取人类或主控命名的 Pane Label，无感自动将其应用到 live agent 上，保证看板一目了然。
 

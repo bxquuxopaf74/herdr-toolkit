@@ -84,8 +84,20 @@ chmod +x *.sh
 
 作为主控模型（如 Antigravity / Claude / Codex），在需要调度 Worker 时：
 
-### 1. 拆分窗格
+### 0. 双端视口探针（锁定 Windows 还是 WSL 前台）
 ```bash
+# 同时探测两端活跃工作区，匹配当前项目与 focused: true
+herdr workspace list
+wsl -e bash -ic 'herdr workspace list'
+# 锁定为 WSL 时后续命令前置 wsl -e bash -ic "..."；锁定为 Windows 时走原生
+```
+
+### 1. 显式开窗或拆分窗格
+```bash
+# 推荐方式 A：多 Agent 展示、竞技或需用户查验时，创建独立显式标签页（顶部标签可见）
+herdr tab create --workspace <workspace_id> --label "cxd" --cwd "$PWD"
+
+# 方式 B：轻量同屏协助，拆分窗格
 herdr pane split --current --direction right --cwd "$PWD" --no-focus
 ```
 
