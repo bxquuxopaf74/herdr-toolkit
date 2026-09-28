@@ -107,12 +107,14 @@ class TestHerdrToolkit(unittest.TestCase):
 
         # Runner skill assertions
         self.assertIn("HERDR_PANE_ID", runner_skill)
+        self.assertIn("$env:HERDR_PANE_ID", runner_skill)
         self.assertIn("takeover", runner_skill)
         self.assertIn("agent_not_found", runner_skill)
         self.assertIn("pane_id", runner_skill)
 
         # Watch skill assertions
         self.assertIn("HERDR_PANE_ID", watch_skill)
+        self.assertIn("$env:HERDR_PANE_ID", watch_skill)
         self.assertIn("takeover", watch_skill)
         self.assertIn("agent_not_found", watch_skill)
         self.assertIn("通知未送达", watch_skill)
@@ -231,6 +233,35 @@ class TestHerdrToolkit(unittest.TestCase):
                 with patch("subprocess.run", side_effect=mock_run_all_fail):
                     res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
                     self.assertFalse(res, "notify_coordinator must return False when both prompt and pane fallback fail")
+
+        # 场景 E (核心回归测试): returncode != 0 但 stdout 包含 "working" 关键字，且 Pane 回退失败 -> 坚决不能假成功，必须返回 False
+        def mock_run_nonzero_with_working_stdout(cmd, *args, **kwargs):
+            if "agent" in cmd and "prompt" in cmd:
+                # 模拟 CLI 退出非 0，但输出中包含 working 状态词（如超时报错）
+                return subprocess.CompletedProcess(cmd, 1, stdout="error: timed out waiting for working state", stderr="")
+            if "pane" in cmd and ("send-text" in cmd or "send-keys" in cmd):
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="pane not found")
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+        with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
+            with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
+                with patch("subprocess.run", side_effect=mock_run_nonzero_with_working_stdout):
+                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    self.assertFalse(res, "notify_coordinator must NOT report success when returncode != 0 even if stdout contains 'working'")
+
+        # 场景 F (结构化 JSON 错误回归): returncode == 0 但 stdout 为 {"error": "..."}，且 Pane 回退失败 -> 必须返回 False
+        def mock_run_json_error(cmd, *args, **kwargs):
+            if "agent" in cmd and "prompt" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"error": "Agent is locked"}', stderr="")
+            if "pane" in cmd and ("send-text" in cmd or "send-keys" in cmd):
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="pane not found")
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+        with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
+            with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
+                with patch("subprocess.run", side_effect=mock_run_json_error):
+                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    self.assertFalse(res, "notify_coordinator must return False when prompt output contains json error")
 
 
 if __name__ == "__main__":

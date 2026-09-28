@@ -183,21 +183,32 @@ herdr pane send-keys <pane_id> enter
 
 当任务预计耗时超过数分钟时，按 `herdr-watch` 规范启动看门狗守护，然后**立即退出当前回答回合**：
 
+Windows PowerShell：
+```powershell
+herdr-watch --coordinator "$env:HERDR_PANE_ID" --worker "<worker_name>" --worktree "$PWD" --daemon
+```
+
+WSL / Linux：
 ```bash
 herdr-watch --coordinator "$HERDR_PANE_ID" --worker "<worker_name>" --worktree "$PWD" --daemon
 ```
 
 > ⚠️ **监工标识纪律（必须使用唯一 `pane_id`，严禁通用 CLI 名称）**：
-> 1. **唯一标识**：`--coordinator` 参数**必须传入唯一的 `pane_id`**（如环境变量 `$HERDR_PANE_ID`，或通过 `herdr pane current` 获取的 `w0:p8`）。
+> 1. **唯一标识**：`--coordinator` 参数**必须传入唯一的 `pane_id`**（如 WSL: `$HERDR_PANE_ID`，Windows PowerShell: `$env:HERDR_PANE_ID`，或通过 `herdr pane current` 获取的 `w0:p8`）。
 > 2. **严禁使用通用 CLI 名称**：**绝对不要**传 `codex`、`claude`、`agy` 等工具类型名！因为同一台机器往往并发运行多个同类 CLI 实例（例如同机多个 codex），通用类型名既无法匹配具体的 Agent Name，又存在多实例歧义，会导致 `herdr agent prompt` 报 `agent_not_found` 并彻底丢失完成通知。
 > 3. **重启与失效接管**：若主控终端发生重启或会话断开导致原有 pane 失效，新主控无需杀死 Worker，直接使用当前新窗格执行接管即可无缝重新绑定唤醒通道：
->    ```bash
->    herdr-watch takeover <worker_name> -c "$HERDR_PANE_ID"
->    ```
+>    - Windows PowerShell:
+>      ```powershell
+>      herdr-watch takeover <worker_name> -c "$env:HERDR_PANE_ID"
+>      ```
+>    - WSL / Linux:
+>      ```bash
+>      herdr-watch takeover <worker_name> -c "$HERDR_PANE_ID"
+>      ```
 > 4. **通知失败双层保底**：看门狗先尝试原生 `agent prompt` 唤醒；若返回非 0 或未就绪，自动回退到底层 `pane send-text` + `Enter` 注入。若通知最终无法送达（如监工已被销毁），任务会在大盘标注 `[通知未送达]` 并详细记录错误日志，绝不静默假成功。
 
 主控向用户汇报：
-> “已在 Herdr 显式创建标签页并以全授权模式拉起 `<worker>`，后台看门狗守护已启动（监工: `$HERDR_PANE_ID`）。Worker 完成后将自动唤醒我继续下一阶段。”
+> “已在 Herdr 显式创建标签页并以全授权模式拉起 `<worker>`，后台看门狗守护已启动（监工: `$HERDR_PANE_ID` / `$env:HERDR_PANE_ID`）。Worker 完成后将自动唤醒我继续下一阶段。”
 然后**立即结束当前轮次**，实现 0 Token 消耗等待。
 
 ---
@@ -223,4 +234,4 @@ herdr-watch --coordinator "$HERDR_PANE_ID" --worker "<worker_name>" --worktree "
    - **自愈**：
      1. 立即运行 `herdr-watch ps`，确认当前任务是否显示 `[通知未送达]` 及交付详情；
      2. 检查当前主控窗格实际 `pane_id`（通过 `echo $HERDR_PANE_ID` 或 `herdr pane current`）；
-     3. 运行 `herdr-watch takeover <worker> -c "$HERDR_PANE_ID"` 重新接管监工，或直接读取 Worker 的报告/提交完成后续验收。
+     3. 运行 `herdr-watch takeover <worker> -c "$HERDR_PANE_ID"`（Windows PowerShell 下使用 `-c "$env:HERDR_PANE_ID"`）重新接管监工，或直接读取 Worker 的报告/提交完成后续验收。

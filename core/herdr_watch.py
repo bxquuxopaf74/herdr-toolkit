@@ -513,13 +513,23 @@ def notify_coordinator(
                 encoding="utf-8",
                 errors="replace",
             )
-            if proc.returncode == 0 or "working" in proc.stdout:
+            is_prompt_success = False
+            if proc.returncode == 0:
+                is_prompt_success = True
+                try:
+                    out_json = json.loads(proc.stdout)
+                    if isinstance(out_json, dict) and (out_json.get("error") or out_json.get("success") is False):
+                        is_prompt_success = False
+                except Exception:
+                    pass
+
+            if is_prompt_success:
                 logger.info(f"成功唤醒 Coordinator [{prompt_target}]！")
                 return True
             else:
                 err_msg = proc.stderr.strip() or proc.stdout.strip()
                 logger.warning(
-                    f"Prompt 注入返回非 0 ({err_msg})，尝试 Pane 级稳健回退唤醒..."
+                    f"Prompt 注入返回非 0 或失败 (code={proc.returncode}, {err_msg})，尝试 Pane 级稳健回退唤醒..."
                 )
                 if pane_id:
                     try:
@@ -548,12 +558,22 @@ def notify_coordinator(
         encoding="utf-8",
         errors="replace",
     )
+    is_oneway_success = False
     if proc.returncode == 0:
+        is_oneway_success = True
+        try:
+            out_json = json.loads(proc.stdout)
+            if isinstance(out_json, dict) and (out_json.get("error") or out_json.get("success") is False):
+                is_oneway_success = False
+        except Exception:
+            pass
+
+    if is_oneway_success:
         logger.info(f"单向发送通知成功！")
         return True
     else:
         err_msg = proc.stderr.strip() or proc.stdout.strip()
-        logger.warning(f"单向 Prompt 注入失败 ({err_msg})，尝试 Pane 级回退...")
+        logger.warning(f"单向 Prompt 注入失败 (code={proc.returncode}, {err_msg})，尝试 Pane 级回退...")
         if pane_id:
             try:
                 r1 = subprocess.run([*herdr_cmd, "pane", "send-text", pane_id, message], capture_output=True, text=True)
