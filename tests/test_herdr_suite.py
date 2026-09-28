@@ -84,6 +84,154 @@ class TestHerdrToolkit(unittest.TestCase):
             p = TOOLKIT_ROOT / "scripts" / script
             self.assertTrue(p.is_file(), f"Missing script: {script}")
 
+    def test_mirror_consistency(self):
+        """Ensure core/herdr_watch.py and skills/herdr-watch/scripts/herdr_watch.py are identical."""
+        core_watch = (TOOLKIT_ROOT / "core" / "herdr_watch.py").read_text(encoding="utf-8")
+        skill_watch = (
+            TOOLKIT_ROOT / "skills" / "herdr-watch" / "scripts" / "herdr_watch.py"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(
+            core_watch,
+            skill_watch,
+            "core/herdr_watch.py and skills/herdr-watch/scripts/herdr_watch.py are not identical!",
+        )
+
+    def test_skills_documentation_coverage(self):
+        """Ensure skills document unique pane_id, restart/takeover, and notification failure handling."""
+        runner_skill = (TOOLKIT_ROOT / "skills" / "herdr-agent-runner" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
+        watch_skill = (TOOLKIT_ROOT / "skills" / "herdr-watch" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
+
+        # Runner skill assertions
+        self.assertIn("HERDR_PANE_ID", runner_skill)
+        self.assertIn("takeover", runner_skill)
+        self.assertIn("agent_not_found", runner_skill)
+        self.assertIn("pane_id", runner_skill)
+
+        # Watch skill assertions
+        self.assertIn("HERDR_PANE_ID", watch_skill)
+        self.assertIn("takeover", watch_skill)
+        self.assertIn("agent_not_found", watch_skill)
+        self.assertIn("通知未送达", watch_skill)
+
+    def test_is_pane_id_format(self):
+        """Test is_pane_id_format detection."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        from core.herdr_watch import is_pane_id_format
+
+        self.assertTrue(is_pane_id_format("w0:p8"))
+        self.assertTrue(is_pane_id_format("w16:p1"))
+        self.assertTrue(is_pane_id_format("p1"))
+        self.assertTrue(is_pane_id_format("pB"))
+        self.assertFalse(is_pane_id_format("codex"))
+        self.assertFalse(is_pane_id_format("claude"))
+        self.assertFalse(is_pane_id_format("focus-worker"))
+        self.assertFalse(is_pane_id_format(""))
+        self.assertFalse(is_pane_id_format(None))
+
+    def test_resolve_coordinator_target(self):
+        """Test resolve_coordinator_target under unique pane_id, ambiguous CLI name, and single match."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        from unittest.mock import patch
+        from core.herdr_watch import resolve_coordinator_target
+
+        # 1. 显式 pane_id
+        with patch("core.herdr_watch.get_pane_info", return_value={"pane_id": "w0:p8"}):
+            tgt, pid, err = resolve_coordinator_target(["herdr"], "w0:p8")
+            self.assertEqual(tgt, "w0:p8")
+            self.assertEqual(pid, "w0:p8")
+            self.assertIsNone(err)
+
+        # 2. 通用 CLI 名称且存在多个匹配实例（多 codex 冲突复现）
+        multi_agents = [
+            {"agent": "codex", "pane_id": "w0:p1"},
+            {"agent": "codex", "pane_id": "w0:p8"},
+        ]
+        with patch("core.herdr_watch.get_agent_info", return_value={"status": "unknown", "data": {}}):
+            with patch("core.herdr_watch.get_all_herdr_agents", return_value=multi_agents):
+                with patch("core.herdr_watch.get_all_herdr_panes", return_value=[]):
+                    tgt, pid, err = resolve_coordinator_target(["herdr"], "codex")
+                    self.assertIsNone(tgt)
+                    self.assertIsNone(pid)
+                    self.assertIsNotNone(err)
+                    self.assertIn("通用 CLI 名称", err)
+                    self.assertIn("歧义无法唯一定位", err)
+
+        # 3. 通用 CLI 名称且仅存在单个匹配实例（自动安全绑定）
+        single_agent = [{"agent": "codex", "pane_id": "w0:p8"}]
+        with patch("core.herdr_watch.get_agent_info", return_value={"status": "unknown", "data": {}}):
+            with patch("core.herdr_watch.get_all_herdr_agents", return_value=single_agent):
+                with patch("core.herdr_watch.get_all_herdr_panes", return_value=[]):
+                    tgt, pid, err = resolve_coordinator_target(["herdr"], "codex")
+                    self.assertEqual(tgt, "w0:p8")
+                    self.assertEqual(pid, "w0:p8")
+                    self.assertIsNone(err)
+
+    def test_notify_coordinator_return_value_and_fallbacks(self):
+        """Regression test for false positive in notify_coordinator when injection fails."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        import logging
+        import subprocess
+        from unittest.mock import patch, MagicMock
+        from core.herdr_watch import notify_coordinator
+
+        logger = logging.getLogger("test_logger")
+
+        # 场景 A: Prompt 成功 -> 返回 True
+        def mock_run_prompt_success(cmd, *args, **kwargs):
+            if "agent" in cmd and "prompt" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="working", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+        with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
+            with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
+                with patch("subprocess.run", side_effect=mock_run_prompt_success):
+                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    self.assertTrue(res, "notify_coordinator should return True when prompt succeeds")
+
+        # 场景 B: Prompt 失败且无法获取 pane_id / agent_not_found -> 必须返回 False (原代码错误返回 True)
+        def mock_run_prompt_fail(cmd, *args, **kwargs):
+            if "agent" in cmd and "prompt" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="agent_not_found")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="agent_not_found")
+
+        with patch("core.herdr_watch.resolve_coordinator_target", return_value=(None, None, "not found")):
+            with patch("core.herdr_watch.get_agent_info", return_value={"status": "unknown", "data": {}}):
+                with patch("subprocess.run", side_effect=mock_run_prompt_fail):
+                    res = notify_coordinator(["herdr"], "codex", "hello", logger, max_wait_seconds=1)
+                    self.assertFalse(res, "notify_coordinator must return False when resolution & prompt fail")
+
+        # 场景 C: Prompt 失败，但通过 Pane 级回退成功 -> 返回 True
+        def mock_run_pane_fallback_success(cmd, *args, **kwargs):
+            if "agent" in cmd and "prompt" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="agent_not_found")
+            if "pane" in cmd and ("send-text" in cmd or "send-keys" in cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+        with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
+            with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
+                with patch("subprocess.run", side_effect=mock_run_pane_fallback_success):
+                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    self.assertTrue(res, "notify_coordinator should return True when pane fallback succeeds")
+
+        # 场景 D: Prompt 失败且 Pane 级回退也失败 -> 必须返回 False (原代码错误返回 True)
+        def mock_run_all_fail(cmd, *args, **kwargs):
+            if "agent" in cmd and "prompt" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="error")
+            if "pane" in cmd and ("send-text" in cmd or "send-keys" in cmd):
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="pane_not_found")
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+        with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
+            with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
+                with patch("subprocess.run", side_effect=mock_run_all_fail):
+                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    self.assertFalse(res, "notify_coordinator must return False when both prompt and pane fallback fail")
+
 
 if __name__ == "__main__":
     unittest.main()

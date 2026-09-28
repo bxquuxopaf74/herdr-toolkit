@@ -325,6 +325,144 @@ def infer_group(
     return "default"
 
 
+def is_herdr_available(herdr_cmd: list[str]) -> bool:
+    """检查 Herdr 服务是否可连通"""
+    try:
+        proc = subprocess.run(
+            [*herdr_cmd, "workspace", "list"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def is_pane_id_format(target: Optional[str]) -> bool:
+    """判断字符串是否为标准的 Herdr pane_id 格式 (如 w0:p8 或 p8)"""
+    if not target or not isinstance(target, str):
+        return False
+    return bool(re.match(r"^(?:w\d+:)?p[a-zA-Z0-9]+$", target.strip()))
+
+
+def get_pane_info(herdr_cmd: list[str], pane_id: str) -> dict[str, Any]:
+    """获取指定 Pane 的实时信息"""
+    try:
+        proc = subprocess.run(
+            [*herdr_cmd, "pane", "get", pane_id],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode == 0 and proc.stdout:
+            data = json.loads(proc.stdout)
+            return data.get("result", {}).get("pane", {})
+    except Exception:
+        pass
+    return {}
+
+
+def get_all_herdr_panes(herdr_cmd: list[str]) -> list[dict[str, Any]]:
+    """查询 Herdr 实例中管理的所有 Pane 列表"""
+    try:
+        proc = subprocess.run(
+            [*herdr_cmd, "pane", "list"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode == 0 and proc.stdout:
+            data = json.loads(proc.stdout)
+            return data.get("result", {}).get("panes", [])
+    except Exception:
+        pass
+    return []
+
+
+def resolve_coordinator_target(
+    herdr_cmd: list[str],
+    coordinator: str,
+    logger: Optional[logging.Logger] = None,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    解析并校验 Coordinator 目标，返回 (resolved_target, resolved_pane_id, error_message)。
+    优先按唯一 pane_id 寻址，防止多 Agent 协作环境中因通用 CLI 名称（如 codex）导致歧义与通知丢失。
+    """
+    if not coordinator or not coordinator.strip():
+        return None, None, "未指定 Coordinator 参数"
+
+    coord = coordinator.strip()
+
+    # 1. 若已经是标准 pane_id 格式（如 w0:p8, p8）
+    if is_pane_id_format(coord):
+        pane_data = get_pane_info(herdr_cmd, coord)
+        if pane_data:
+            return coord, coord, None
+        panes = get_all_herdr_panes(herdr_cmd)
+        if panes:
+            for p in panes:
+                if p.get("pane_id") == coord:
+                    return coord, coord, None
+            return coord, coord, f"指定的 Coordinator pane_id [{coord}] 在当前 Herdr 会话中未找到，可能已被关闭或失效"
+        return coord, coord, None
+
+    # 2. 尝试作为 agent name 查询
+    info = get_agent_info(herdr_cmd, coord)
+    agent_data = info.get("data", {})
+    if agent_data and agent_data.get("pane_id"):
+        return coord, agent_data.get("pane_id"), None
+
+    agents = get_all_herdr_agents(herdr_cmd)
+    for a in agents:
+        if a.get("name") == coord and a.get("pane_id"):
+            return coord, a.get("pane_id"), None
+
+    panes = get_all_herdr_panes(herdr_cmd)
+    for p in panes:
+        if (p.get("label") == coord or p.get("name") == coord) and p.get("pane_id"):
+            return coord, p.get("pane_id"), None
+
+    # 3. 检查是否为通用 CLI 名称（如 codex, claude, agy, gemini, pi, hermes, cby, cxd 等）
+    cli_names = {"codex", "claude", "agy", "gemini", "pi", "hermes", "codebuddy", "cby", "cxd", "cmy", "hmy", "piy", "gky"}
+    c_lower = coord.lower()
+    if c_lower in cli_names:
+        matching_panes: list[str] = []
+        for a in agents:
+            if str(a.get("agent", "")).lower() == c_lower or str(a.get("kind", "")).lower() == c_lower:
+                pid = a.get("pane_id")
+                if pid and pid not in matching_panes:
+                    matching_panes.append(pid)
+        for p in panes:
+            if str(p.get("agent", "")).lower() == c_lower or str(p.get("kind", "")).lower() == c_lower:
+                pid = p.get("pane_id")
+                if pid and pid not in matching_panes:
+                    matching_panes.append(pid)
+
+        if len(matching_panes) > 1:
+            err = (
+                f"Coordinator 目标 [{coord}] 为通用 CLI 名称，且同机检测到存在多个匹配实例 "
+                f"({', '.join(matching_panes)})，存在歧义无法唯一定位！"
+                f"在多 Agent 环境中，必须指定唯一的 pane_id（如 --coordinator $HERDR_PANE_ID 或如 {matching_panes[0]}）或唯一 Agent Name。"
+            )
+            return None, None, err
+        elif len(matching_panes) == 1:
+            pid = matching_panes[0]
+            if logger:
+                logger.warning(
+                    f"Coordinator [{coord}] 为通用 CLI 名称，自动绑定到唯一匹配的 pane_id: [{pid}]；强烈建议使用唯一 pane_id 启动！"
+                )
+            return pid, pid, None
+        else:
+            return None, None, f"未找到任何名称或类型为 [{coord}] 的活跃 Agent 或 Pane"
+
+    return None, None, f"未能定位 Coordinator [{coord}]：未找到匹配的 live agent 或 pane"
+
+
 def notify_coordinator(
     herdr_cmd: list[str],
     coordinator: str,
@@ -332,22 +470,37 @@ def notify_coordinator(
     logger: logging.Logger,
     max_wait_seconds: int = 300,
 ) -> bool:
-    """当 Coordinator 空闲时，向其注入 Prompt 进行唤醒"""
+    """当 Coordinator 空闲时，向其注入 Prompt 进行唤醒，失败时回退到 Pane 级按键注入"""
     logger.info(f"等待 Coordinator [{coordinator}] 进入就绪状态以便唤醒...")
     start_time = time.time()
 
+    target, pane_id, resolve_err = resolve_coordinator_target(herdr_cmd, coordinator, logger=logger)
+    if resolve_err and not pane_id:
+        if is_pane_id_format(coordinator):
+            target = coordinator
+            pane_id = coordinator
+        else:
+            logger.error(f"Coordinator 解析失败: {resolve_err}")
+            return False
+
+    prompt_target = target or coordinator
+
     while time.time() - start_time < max_wait_seconds:
-        info = get_agent_info(herdr_cmd, coordinator)
+        info = get_agent_info(herdr_cmd, prompt_target)
         status = info.get("status")
+        if status in ("unknown", None) and pane_id:
+            pane_info = get_pane_info(herdr_cmd, pane_id)
+            if pane_info:
+                status = pane_info.get("agent_status") or "unknown"
 
         if status in ("idle", "done", "unknown"):
-            logger.info(f"Coordinator [{coordinator}] 当前状态: {status}，执行唤醒注入...")
+            logger.info(f"Coordinator [{prompt_target}] 当前状态: {status}，执行唤醒注入...")
             proc = subprocess.run(
                 [
                     *herdr_cmd,
                     "agent",
                     "prompt",
-                    coordinator,
+                    prompt_target,
                     message,
                     "--wait",
                     "--until",
@@ -361,46 +514,59 @@ def notify_coordinator(
                 errors="replace",
             )
             if proc.returncode == 0 or "working" in proc.stdout:
-                logger.info(f"成功唤醒 Coordinator [{coordinator}]！")
+                logger.info(f"成功唤醒 Coordinator [{prompt_target}]！")
                 return True
             else:
                 err_msg = proc.stderr.strip() or proc.stdout.strip()
                 logger.warning(
                     f"Prompt 注入返回非 0 ({err_msg})，尝试 Pane 级稳健回退唤醒..."
                 )
-                pane_id = info.get("data", {}).get("pane_id")
                 if pane_id:
                     try:
-                        subprocess.run([*herdr_cmd, "pane", "send-text", pane_id, message], capture_output=True)
+                        r1 = subprocess.run([*herdr_cmd, "pane", "send-text", pane_id, message], capture_output=True, text=True)
                         time.sleep(0.25)
-                        subprocess.run([*herdr_cmd, "pane", "send-keys", pane_id, "Enter"], capture_output=True)
-                        logger.info(f"成功通过 Pane 回退机制唤醒 Coordinator [{coordinator}] (Pane: {pane_id})！")
-                        return True
+                        r2 = subprocess.run([*herdr_cmd, "pane", "send-keys", pane_id, "Enter"], capture_output=True, text=True)
+                        if r1.returncode == 0 and r2.returncode == 0:
+                            logger.info(f"成功通过 Pane 回退机制唤醒 Coordinator [{coordinator}] (Pane: {pane_id})！")
+                            return True
+                        else:
+                            logger.error(f"Pane 级唤醒异常: send-text code={r1.returncode}, send-keys code={r2.returncode}")
                     except Exception as e:
                         logger.error(f"Pane 级唤醒异常: {e}")
-                return True
+                else:
+                    logger.error(f"无法确定 Coordinator [{coordinator}] 的 pane_id，无法执行 Pane 回退唤醒！")
+                return False
 
         logger.debug(f"Coordinator 仍在忙碌状态 ({status})，15秒后重试...")
         time.sleep(15)
 
     logger.warning("等待 Coordinator 空闲超时，尝试单向发送通知...")
     proc = subprocess.run(
-        [*herdr_cmd, "agent", "prompt", coordinator, message],
+        [*herdr_cmd, "agent", "prompt", prompt_target, message],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
-    if proc.returncode != 0:
-        pane_id = info.get("data", {}).get("pane_id")
+    if proc.returncode == 0:
+        logger.info(f"单向发送通知成功！")
+        return True
+    else:
+        err_msg = proc.stderr.strip() or proc.stdout.strip()
+        logger.warning(f"单向 Prompt 注入失败 ({err_msg})，尝试 Pane 级回退...")
         if pane_id:
             try:
-                subprocess.run([*herdr_cmd, "pane", "send-text", pane_id, message], capture_output=True)
+                r1 = subprocess.run([*herdr_cmd, "pane", "send-text", pane_id, message], capture_output=True, text=True)
                 time.sleep(0.25)
-                subprocess.run([*herdr_cmd, "pane", "send-keys", pane_id, "Enter"], capture_output=True)
-            except Exception:
-                pass
-    return False
+                r2 = subprocess.run([*herdr_cmd, "pane", "send-keys", pane_id, "Enter"], capture_output=True, text=True)
+                if r1.returncode == 0 and r2.returncode == 0:
+                    logger.info(f"单向 Pane 回退发送成功 (Pane: {pane_id})！")
+                    return True
+                else:
+                    logger.error(f"单向 Pane 回退发送失败: send-text code={r1.returncode}, send-keys code={r2.returncode}")
+            except Exception as e:
+                logger.error(f"单向 Pane 发送异常: {e}")
+        return False
 
 
 def run_git(cwd: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -1956,6 +2122,9 @@ def cmd_ps(args: argparse.Namespace) -> int:
                 w_status = t.get("worker_status", "-")
                 detail = f"worker: {w_status}"
 
+        if t.get("notification_status") == "failed":
+            detail = f"[通知未送达] {detail}"
+
         status_display = f"[{status}]"
         safe_print(f"{worker:<16} {group:<16} {coordinator:<18} {mode:<7} {status_display:<11} {elapsed_str:<9} {pid:<7} {detail}")
 
@@ -2080,18 +2249,28 @@ def cmd_takeover(args: argparse.Namespace) -> int:
     group = args.group
 
     tasks = list_all_tasks(group_filter=group)
-    matched = [t for t in tasks if t.get("worker") == worker and t.get("status") == "running"]
+    matched = [t for t in tasks if t.get("worker") == worker and t.get("status") in ("running", "cooling", "probing")]
 
     if not matched:
         safe_print(f"未找到 Worker [{worker}] 正在运行的看门狗任务。")
         return 1
 
+    herdr_cmd = resolve_herdr_cmd()
+    target_coord, coord_pane_id, coord_err = resolve_coordinator_target(herdr_cmd, new_coord)
+    if coord_err and not is_pane_id_format(new_coord) and is_herdr_available(herdr_cmd):
+        safe_print(f"[ERROR] 新的 Coordinator 监工目标解析失败: {coord_err}")
+        return 2
+
+    final_coord = coord_pane_id if (coord_pane_id and not is_pane_id_format(new_coord)) else new_coord
+
     target_task = matched[0]
     old_coord = target_task.get("coordinator", "unknown")
-    target_task["coordinator"] = new_coord
+    target_task["coordinator"] = final_coord
+    if coord_pane_id:
+        target_task["coordinator_pane_id"] = coord_pane_id
     save_task_state(target_task)
 
-    safe_print(f"[OK] 成功转接！Worker [{worker}] 的看门狗监工已由 [{old_coord}] 变更为 [{new_coord}]。")
+    safe_print(f"[OK] 成功转接！Worker [{worker}] 的看门狗监工已由 [{old_coord}] 变更为 [{final_coord}]。")
     safe_print("后台看门狗将在任务完成或阻塞时自动唤醒新的监工。")
     return 0
 
@@ -2143,6 +2322,17 @@ def cmd_start(args: argparse.Namespace) -> int:
             mode = "status"
 
     group = infer_group(args.group, args.worker, herdr_cmd, worktree_path or repo_path)
+
+    # 校验并解析 Coordinator 目标，防止通用 CLI 名称或已失效 pane 引发歧义
+    target_coord, coord_pane_id, coord_err = resolve_coordinator_target(herdr_cmd, args.coordinator)
+    if coord_err and not is_pane_id_format(args.coordinator):
+        if is_herdr_available(herdr_cmd):
+            safe_print(f"[ERROR] Coordinator 监工目标解析失败: {coord_err}")
+            safe_print("提示：在多 Agent 协作环境中，必须指定唯一的 pane_id（如 --coordinator $HERDR_PANE_ID 或具体的 pane_id 如 w0:p8）或唯一 Agent 名称。")
+            return 2
+    if coord_pane_id and coord_pane_id != args.coordinator:
+        safe_print(f"[INFO] Coordinator [{args.coordinator}] 已自动解析并绑定到唯一 pane_id: [{coord_pane_id}]")
+        args.coordinator = coord_pane_id
 
     if args.log_file:
         log_file = normalize_path(args.log_file)
@@ -2244,6 +2434,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         "task_id": f"{group}__{args.worker}",
         "worker": args.worker,
         "coordinator": args.coordinator,
+        "coordinator_pane_id": coord_pane_id or (args.coordinator if is_pane_id_format(args.coordinator) else ""),
+        "notification_status": "pending",
+        "notification_delivered": False,
         "group": group,
         "mode": mode,
         "worktree": worktree_path,
@@ -2292,8 +2485,12 @@ def cmd_start(args: argparse.Namespace) -> int:
             logger.error(invalid_base_msg)
             task_state["status"] = "error"
             task_state["result_message"] = invalid_base_msg
+            notified = notify_coordinator(herdr_cmd, args.coordinator, invalid_base_msg, logger)
+            task_state["notification_delivered"] = notified
+            task_state["notification_status"] = "delivered" if notified else "failed"
             save_task_state(task_state)
-            notify_coordinator(herdr_cmd, args.coordinator, invalid_base_msg, logger)
+            if not notified:
+                logger.error(f"【通知送达失败】无法向 Coordinator [{args.coordinator}] 送达 base_commit 错误通知！")
             return 2
 
         base_commit = verify_res.stdout.strip()
@@ -2339,8 +2536,12 @@ def cmd_start(args: argparse.Namespace) -> int:
             logger.error(timeout_msg)
             task_state["status"] = "timeout"
             task_state["result_message"] = timeout_msg
+            notified = notify_coordinator(herdr_cmd, args.coordinator, timeout_msg, logger)
+            task_state["notification_delivered"] = notified
+            task_state["notification_status"] = "delivered" if notified else "failed"
             save_task_state(task_state)
-            notify_coordinator(herdr_cmd, args.coordinator, timeout_msg, logger)
+            if not notified:
+                logger.error(f"【通知送达失败】无法向 Coordinator [{args.coordinator}] 送达超时报警通知！")
             return 1
 
         worker_info = get_agent_info(herdr_cmd, args.worker)
@@ -2584,8 +2785,12 @@ def cmd_start(args: argparse.Namespace) -> int:
                 logger.warning("检测到 Worker 处于不可自动解除的 blocked 状态，立即通知 Coordinator...")
                 task_state["status"] = "blocked"
                 task_state["result_message"] = blocked_msg
+                notified = notify_coordinator(herdr_cmd, args.coordinator, blocked_msg, logger)
+                task_state["notification_delivered"] = notified
+                task_state["notification_status"] = "delivered" if notified else "failed"
                 save_task_state(task_state)
-                notify_coordinator(herdr_cmd, args.coordinator, blocked_msg, logger)
+                if not notified:
+                    logger.error(f"【通知送达失败】Worker 阻塞报警无法送达 Coordinator [{args.coordinator}]！")
                 return 0
 
         completed = False
@@ -2627,8 +2832,12 @@ def cmd_start(args: argparse.Namespace) -> int:
                         logger.error(git_error_msg)
                         task_state["status"] = "error"
                         task_state["result_message"] = git_error_msg
+                        notified = notify_coordinator(herdr_cmd, args.coordinator, git_error_msg, logger)
+                        task_state["notification_delivered"] = notified
+                        task_state["notification_status"] = "delivered" if notified else "failed"
                         save_task_state(task_state)
-                        notify_coordinator(herdr_cmd, args.coordinator, git_error_msg, logger)
+                        if not notified:
+                            logger.error(f"【通知送达失败】无法向 Coordinator [{args.coordinator}] 送达 Git 判定错误通知！")
                         return 2
 
                 msg_res = run_git(worktree_path, "log", "-1", "--pretty=%s")
@@ -2665,8 +2874,16 @@ def cmd_start(args: argparse.Namespace) -> int:
                     logger.info(f"通知内容: {failure_msg}")
                     task_state["status"] = "blocked"
                     task_state["result_message"] = failure_msg
+                    notified = notify_coordinator(herdr_cmd, args.coordinator, failure_msg, logger)
+                    task_state["notification_delivered"] = notified
+                    task_state["notification_status"] = "delivered" if notified else "failed"
                     save_task_state(task_state)
-                    notify_coordinator(herdr_cmd, args.coordinator, failure_msg, logger)
+                    if not notified:
+                        logger.error(
+                            f"【通知送达失败】检测到 Worker 失败标志，但向 Coordinator [{args.coordinator}] 发送通知失败！对话未能被唤醒。"
+                        )
+                    else:
+                        logger.info(f"【通知已送达】已成功唤醒 Coordinator [{args.coordinator}]。")
                     logger.info("Watchdog 任务结束，Worker 以失败/阻塞结果退出。")
                     return 3
 
@@ -2720,9 +2937,16 @@ def cmd_start(args: argparse.Namespace) -> int:
             logger.info(f"通知内容: {final_msg}")
             task_state["status"] = "completed"
             task_state["result_message"] = final_msg
+            notified = notify_coordinator(herdr_cmd, args.coordinator, final_msg, logger)
+            task_state["notification_delivered"] = notified
+            task_state["notification_status"] = "delivered" if notified else "failed"
             save_task_state(task_state)
-
-            notify_coordinator(herdr_cmd, args.coordinator, final_msg, logger)
+            if not notified:
+                logger.error(
+                    f"【通知送达失败】Worker 任务已完成，但向 Coordinator [{args.coordinator}] 发送完成通知失败！对话未能被唤醒。"
+                )
+            else:
+                logger.info(f"【通知已送达】已成功唤醒 Coordinator [{args.coordinator}]。")
             logger.info("Watchdog 任务结束，正常退出。")
             return 0
 

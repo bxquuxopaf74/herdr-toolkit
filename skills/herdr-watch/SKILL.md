@@ -54,30 +54,34 @@ git -C "<worker_worktree_path>" rev-parse HEAD
 
 根据任务类型选择合适的模式（推荐加上 `--group` 或由工具自动从 Herdr Session/工程目录推断）：
 
+> ⚠️ **监工 Coordinator 寻址纪律（必须使用唯一 `pane_id`）**：
+> - 必须传入具体的唯一 `pane_id`（如 `$HERDR_PANE_ID`、`w0:p8`）或唯一 Agent Name。
+> - **严禁使用 `codex`、`claude`、`agy` 等通用 CLI 类型名**：同机经常存在多个同类 CLI 并发（如多个 codex 窗口），通用类型名无法匹配具体的 Agent 实体，且会在多实例下产生歧义，导致 Herdr 报 `agent_not_found` 并彻底丢失唤醒通知！
+
 **代码开发任务（Git 交付模式）** — 要求 Worker 有新 Commit 且工作区干净：
 
 Windows PowerShell：
 ```powershell
-herdr-watch --coordinator "<your_agent_name_or_id>" --worker "<worker_name>" --worktree "<worker_worktree_path>" --base-commit "<base_commit_hash>" --daemon
+herdr-watch --coordinator "$HERDR_PANE_ID" --worker "<worker_name>" --worktree "<worker_worktree_path>" --base-commit "<base_commit_hash>" --daemon
 ```
 
 Git 判定始终在 `--worktree` 中计算 `base_commit..latest_head`；`--repo` 仅用于项目分组和元数据。主仓库与 Worker worktree 指向不同分支时，不得用主仓库的 `HEAD` 判断 Worker 是否产生提交。
 
 WSL / Linux：
 ```bash
-herdr-watch --coordinator "<your_agent_name_or_id>" --worker "<worker_name>" --worktree "<worker_worktree_path>" --base-commit "<base_commit_hash>" --daemon
+herdr-watch --coordinator "$HERDR_PANE_ID" --worker "<worker_name>" --worktree "<worker_worktree_path>" --base-commit "<base_commit_hash>" --daemon
 ```
 
 **非代码产出任务（状态模式）** — Worker 变为 idle/done 即通知：
 
 ```bash
-herdr-watch --coordinator "<your_agent_name_or_id>" --worker "<worker_name>" --mode status --daemon
+herdr-watch --coordinator "$HERDR_PANE_ID" --worker "<worker_name>" --mode status --daemon
 ```
 
 **部署、数据处理等需要区分成功/失败的任务（双标志模式）**：
 
 ```bash
-herdr-watch --coordinator "<your_agent_name_or_id>" --worker "<worker_name>" \
+herdr-watch --coordinator "$HERDR_PANE_ID" --worker "<worker_name>" \
   --mode flag \
   --flag-file "<success.flag>" \
   --failure-flag-file "<failure.flag>" \
@@ -197,10 +201,26 @@ herdr-watch --coordinator "<your_agent_name_or_id>" --worker "<worker_name>" \
 1. **单 Worker 排他锁（Worker Mutex）**：
    - 同一分组下的同一 Worker 只能被一个活跃的看门狗监听。
    - 若重复拉起，系统会自动拦截并打印详细冲突信息（包括 PID、当前监工、已运行时长），防止多 Session 互相抢占或重复投递。
-2. **跨 Session 无缝接管（Takeover）**：
-   - 若发起任务的主控 Session 关闭或切换，新 Session 无需杀掉后台看门狗，只需运行 `herdr-watch takeover <worker> -c <new_id>`，后台守护进程会在判定完成后自动唤醒新 Session。
+2. **跨 Session 无缝接管（Takeover）与监工自愈**：
+   - 若发起任务的主控 Session 关闭、崩溃或终端重启导致原有 `pane_id` 失效，新 Session 无需杀掉后台看门狗或中断 Worker，只需运行：
+     ```bash
+     herdr-watch takeover <worker> -c "$HERDR_PANE_ID"
+     ```
+     后台看门狗会自动将目标监工与唯一 `pane_id` 更新为新窗格，在任务完成或阻塞时自动唤醒新 Session。
 3. **僵尸任务自动自愈（Stale Auto-Healing）**：
    - 若旧看门狗进程意外异常终止，系统在列表与检测时会自动将残留标记为 `STALE` 并允许重新拉起。
+
+---
+
+## 唯一 pane_id 寻址与通知送达保障
+
+1. **唯一 pane_id 寻址机制（严禁通用 CLI 名称）**：
+   - 在多 Agent 或多 Worktree 并发环境中，同机往往运行着多个同种 CLI（如多个 Codex、多个 Claude 等）。若将 `--coordinator` 填为 `codex`，Herdr 的 `agent prompt` 会因无法寻址而报错 `agent_not_found`，导致看门狗判定完成后通知凭空蒸发。
+   - 因此，启动看门狗必须传入精确的 `pane_id`（可通过环境变量 `$HERDR_PANE_ID` 直接获取，或通过 `herdr pane current` 查询）。看门狗引擎在启动和通知时会自动校验唯一性并拒绝多实例歧义的通用 CLI 名称。
+2. **双层唤醒与通知送达保底（送达状态透明化）**：
+   - **主通道**：优先通过 Herdr 原生 `agent prompt <target>` 等待进入 working 状态，实现标准对话唤醒；
+   - **备用通道（Pane 回退）**：若 Prompt 注入返回非 0 或报错（如 Agent 处于特殊交互界面或非标准命名），看门狗自动回退到 `herdr pane send-text <pane_id>` 并追加 `Enter` 键，物理级唤醒窗格；
+   - **状态追踪与看板报警**：若两次尝试均未送达（如 Pane 已被彻底销毁且未及时 takeover），看门狗会准确记录 `notification_status: failed`，在 `herdr-watch ps` 看板中醒目标注 `[通知未送达]`，并记录在日志中，坚决不静默假装成功退出。
 
 ---
 
@@ -218,7 +238,7 @@ herdr-watch --coordinator "<your_agent_name_or_id>" --worker "<worker_name>" \
 
 | 参数 | 必填 | 说明 |
 | :--- | :---: | :--- |
-| `--coordinator, -c` | ✅ | 监工 Agent 的名称或 Pane ID |
+| `--coordinator, -c` | ✅ | 监工 Agent 的唯一 Pane ID（如 `$HERDR_PANE_ID`、`w0:p8`）或唯一 Agent Name；严禁使用通用 CLI 类型名（如 `codex`） |
 | `--worker, -w` | ✅ | Worker Agent 名称或 ID |
 | `--group, -g` | 否 | 所属分组/Session/项目（未填则自动智能推断，用于日志隔离与任务归类） |
 | `--mode` | 否 | `auto`（默认，自动推断）/ `git` / `status` / `flag` |
