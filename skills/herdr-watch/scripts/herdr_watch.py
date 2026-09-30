@@ -2040,28 +2040,32 @@ def check_and_handle_idle_alert(
     if completed or is_probing_or_cooling:
         task_state["idle_alert"] = False
         task_state["idle_seconds"] = 0
+        task_state.pop("idle_alert_message", None)
+        task_state.pop("last_idle_notify_time", None)
         return None, False
 
-    # 2. 若 Worker 处于 blocked 状态，交由专门的解卡/阻塞逻辑处理，不误报
-    if worker_status == "blocked":
-        task_state["idle_alert"] = False
-        task_state["idle_seconds"] = 0
-        return None, False
-
-    # 3. 若 Worker 恢复为 working 状态，重置计时与告警标记（恢复 working 后重置）
-    if worker_status == "working":
-        if task_state.get("idle_alert") or idle_alert_sent or idle_start_time is not None:
-            logger.info(f"Worker [{args.worker}] 状态已恢复为 working，重置闲置告警与计时。")
+    # 2. 若 Worker 状态非 idle/done（如 unknown、working、blocked 或其它状态），
+    # 必须终止本次连续闲置周期，重置计时与告警标记，避免 unknown 等间歇状态后误算为持续 idle
+    if worker_status not in ("idle", "done"):
+        if worker_status == "working":
+            if task_state.get("idle_alert") or idle_alert_sent or idle_start_time is not None:
+                logger.info(f"Worker [{args.worker}] 状态已恢复为 working，重置闲置告警与计时。")
+        elif idle_start_time is not None or task_state.get("idle_alert") or idle_alert_sent:
+            logger.info(
+                f"Worker [{args.worker}] 状态变为非闲置 ({worker_status})，终止本次连续闲置周期。"
+            )
         task_state["idle_alert"] = False
         task_state["idle_seconds"] = 0
         task_state.pop("idle_alert_message", None)
+        task_state.pop("last_idle_notify_time", None)
         return None, False
 
-    # 4. 仅在 flag 或 git 模式下且交付未满足时，针对持续 idle/done 执行闲置告警
-    if mode in ("flag", "git") and worker_status in ("idle", "done") and grace > 0:
+    # 3. 仅在 flag 或 git 模式下且交付未满足时，针对持续 idle/done 执行闲置告警
+    if mode in ("flag", "git") and grace > 0:
         if idle_start_time is None:
             idle_start_time = now
             task_state["idle_seconds"] = 0
+            task_state.pop("last_idle_notify_time", None)
             return idle_start_time, False
 
         idle_seconds = max(0.0, now - idle_start_time)
@@ -2069,7 +2073,17 @@ def check_and_handle_idle_alert(
 
         if idle_seconds >= grace:
             task_state["idle_alert"] = True
-            if not idle_alert_sent:
+
+            # 若本次周期已经成功送达通知，则保持单次提醒，本次周期不再重复发送
+            if idle_alert_sent:
+                return idle_start_time, True
+
+            # 若尚未成功送达（首次触发，或此前发送失败），检查节流间隔（至少 60 秒重试一次）
+            last_notify_time = float(task_state.get("last_idle_notify_time", 0.0))
+            retry_interval = max(60.0, float(getattr(args, "idle_retry_interval", 60.0)))
+            can_notify = (last_notify_time <= 0.0) or ((now - last_notify_time) >= retry_interval)
+
+            if can_notify:
                 idle_elapsed_str = format_duration(idle_seconds)
                 idle_grace_str = format_duration(grace)
                 default_tpl = (
@@ -2095,16 +2109,22 @@ def check_and_handle_idle_alert(
                     f"Worker [{args.worker}] 持续 {worker_status} 达 {idle_elapsed_str}（超限 {idle_grace_str}）且未交付，向 Coordinator 发送闲置提醒..."
                 )
                 notified = notify_coordinator(herdr_cmd, args.coordinator, idle_msg, logger)
-                task_state["idle_alert_sent"] = True
+                task_state["last_idle_notify_time"] = now
                 task_state["idle_alert_time"] = now
                 task_state["idle_alert_message"] = idle_msg
                 task_state["notification_delivered"] = notified
                 task_state["notification_status"] = "delivered" if notified else "failed"
-                if not notified:
-                    logger.error(f"【通知送达失败】Worker 闲置提醒无法送达 Coordinator [{args.coordinator}]！")
-                else:
+
+                if notified:
+                    idle_alert_sent = True
+                    task_state["idle_alert_sent"] = True
                     logger.info(f"【通知已送达】Worker 闲置提醒已送达 Coordinator [{args.coordinator}]。")
-                idle_alert_sent = True
+                else:
+                    idle_alert_sent = False
+                    task_state["idle_alert_sent"] = False
+                    logger.error(
+                        f"【通知送达失败】Worker 闲置提醒无法送达 Coordinator [{args.coordinator}]，将在至少 {int(retry_interval)} 秒后重试！"
+                    )
 
         return idle_start_time, idle_alert_sent
 

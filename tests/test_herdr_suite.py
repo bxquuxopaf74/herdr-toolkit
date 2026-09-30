@@ -752,6 +752,136 @@ class TestHerdrToolkit(unittest.TestCase):
         self.assertFalse(task_state["idle_alert"])
         self.assertEqual(task_state["idle_seconds"], 0)
 
+    def test_idle_alert_unknown_resets_continuous_idle(self):
+        """Test that worker_status=unknown terminates continuous idle cycle to prevent false idle accumulation."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        import argparse
+        import logging
+        from unittest.mock import patch
+        from core.herdr_watch import check_and_handle_idle_alert
+
+        logger = logging.getLogger("test_unknown_reset")
+        args = argparse.Namespace(
+            worker="worker1",
+            coordinator="w0:p8",
+            idle_alert_grace=300,
+            idle_alert_message=None,
+        )
+        task_state = {
+            "status": "running",
+            "worker": "worker1",
+            "coordinator": "w0:p8",
+            "group": "default",
+            "idle_alert": False,
+            "idle_seconds": 0,
+        }
+
+        with patch("core.herdr_watch.notify_coordinator", return_value=True) as mock_notify:
+            # 1. 进入 idle (t=100)
+            idle_start, sent = check_and_handle_idle_alert(
+                ["herdr"], args, task_state, "flag", "idle", False, None, False, logger, 100.0
+            )
+            self.assertEqual(idle_start, 100.0)
+
+            # 2. 持续 idle 50s 到 t=150
+            idle_start, sent = check_and_handle_idle_alert(
+                ["herdr"], args, task_state, "flag", "idle", False, idle_start, sent, logger, 150.0
+            )
+            self.assertEqual(task_state["idle_seconds"], 50)
+
+            # 3. 出现 unknown 状态 (t=160)，必须终止连续闲置周期
+            idle_start, sent = check_and_handle_idle_alert(
+                ["herdr"], args, task_state, "flag", "unknown", False, idle_start, sent, logger, 160.0
+            )
+            self.assertIsNone(idle_start)
+            self.assertFalse(sent)
+            self.assertFalse(task_state["idle_alert"])
+            self.assertEqual(task_state["idle_seconds"], 0)
+
+            # 4. 重新变为 idle (t=200)，开启全新闲置周期
+            idle_start, sent = check_and_handle_idle_alert(
+                ["herdr"], args, task_state, "flag", "idle", False, idle_start, sent, logger, 200.0
+            )
+            self.assertEqual(idle_start, 200.0)
+
+            # 5. 到 t=450 (新周期仅持续 250s < 300s 宽限，若未重置则 50+250=300s 会误报)
+            idle_start, sent = check_and_handle_idle_alert(
+                ["herdr"], args, task_state, "flag", "idle", False, idle_start, sent, logger, 450.0
+            )
+            self.assertFalse(task_state["idle_alert"])
+            self.assertFalse(sent)
+            mock_notify.assert_not_called()
+
+            # 6. 到 t=500 (新周期持续 300s == 300s 宽限)，正式触发告警
+            idle_start, sent = check_and_handle_idle_alert(
+                ["herdr"], args, task_state, "flag", "idle", False, idle_start, sent, logger, 500.0
+            )
+            self.assertTrue(task_state["idle_alert"])
+            self.assertTrue(sent)
+            mock_notify.assert_called_once()
+
+    def test_idle_alert_retry_on_initial_notify_failure(self):
+        """Test throttled retry (>=60s) when initial notify_coordinator fails and stops once delivered."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        import argparse
+        import logging
+        from unittest.mock import patch
+        from core.herdr_watch import check_and_handle_idle_alert
+
+        logger = logging.getLogger("test_retry")
+        args = argparse.Namespace(
+            worker="worker1",
+            coordinator="w0:p8",
+            idle_alert_grace=300,
+            idle_alert_message=None,
+        )
+        task_state = {
+            "status": "running",
+            "worker": "worker1",
+            "coordinator": "w0:p8",
+            "group": "default",
+            "idle_alert": False,
+            "idle_seconds": 0,
+        }
+
+        # 首次通知失败，重试成功
+        notify_results = [False, True]
+
+        with patch("core.herdr_watch.notify_coordinator", side_effect=notify_results) as mock_notify:
+            # 1. 达到宽限 (t=400, idle 300s >= 300s)，首次尝试通知 -> 失败
+            idle_start, sent = check_and_handle_idle_alert(
+                ["herdr"], args, task_state, "flag", "idle", False, 100.0, False, logger, 400.0
+            )
+            self.assertTrue(task_state["idle_alert"])
+            self.assertEqual(task_state["notification_status"], "failed")
+            self.assertFalse(sent, "Notification failed so sent flag must be False")
+            self.assertFalse(task_state["idle_alert_sent"])
+            self.assertEqual(mock_notify.call_count, 1)
+
+            # 2. 30 秒后再次轮询 (t=430, 未达 60 秒节流间隔)，不应重复尝试
+            idle_start, sent = check_and_handle_idle_alert(
+                ["herdr"], args, task_state, "flag", "idle", False, idle_start, sent, logger, 430.0
+            )
+            self.assertFalse(sent)
+            self.assertEqual(task_state["notification_status"], "failed")
+            self.assertEqual(mock_notify.call_count, 1, "Should be throttled within 60s")
+
+            # 3. 65 秒后再次轮询 (t=465, 达到 >=60 秒重试间隔)，执行重试并成功送达
+            idle_start, sent = check_and_handle_idle_alert(
+                ["herdr"], args, task_state, "flag", "idle", False, idle_start, sent, logger, 465.0
+            )
+            self.assertTrue(sent, "Notification recovered and delivered")
+            self.assertEqual(task_state["notification_status"], "delivered")
+            self.assertTrue(task_state["idle_alert_sent"])
+            self.assertEqual(mock_notify.call_count, 2)
+
+            # 4. 再次轮询 (t=550)，因本次周期已成功送达，不再重复通知
+            idle_start, sent = check_and_handle_idle_alert(
+                ["herdr"], args, task_state, "flag", "idle", False, idle_start, sent, logger, 550.0
+            )
+            self.assertTrue(sent)
+            self.assertEqual(mock_notify.call_count, 2, "No duplicate notification once delivered in same cycle")
+
 
 if __name__ == "__main__":
     unittest.main()
