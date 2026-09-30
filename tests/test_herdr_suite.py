@@ -118,6 +118,9 @@ class TestHerdrToolkit(unittest.TestCase):
         self.assertIn("takeover", watch_skill)
         self.assertIn("agent_not_found", watch_skill)
         self.assertIn("通知未送达", watch_skill)
+        self.assertIn("idle-alert-grace", watch_skill)
+        self.assertIn("异常闲置", watch_skill)
+        self.assertIn("IDLE_WARN", watch_skill)
 
     def test_is_pane_id_format(self):
         """Test is_pane_id_format detection."""
@@ -237,7 +240,6 @@ class TestHerdrToolkit(unittest.TestCase):
         # 场景 E (核心回归测试): returncode != 0 但 stdout 包含 "working" 关键字，且 Pane 回退失败 -> 坚决不能假成功，必须返回 False
         def mock_run_nonzero_with_working_stdout(cmd, *args, **kwargs):
             if "agent" in cmd and "prompt" in cmd:
-                # 模拟 CLI 退出非 0，但输出中包含 working 状态词（如超时报错）
                 return subprocess.CompletedProcess(cmd, 1, stdout="error: timed out waiting for working state", stderr="")
             if "pane" in cmd and ("send-text" in cmd or "send-keys" in cmd):
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="pane not found")
@@ -262,6 +264,493 @@ class TestHerdrToolkit(unittest.TestCase):
                 with patch("subprocess.run", side_effect=mock_run_json_error):
                     res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
                     self.assertFalse(res, "notify_coordinator must return False when prompt output contains json error")
+
+    def test_idle_alert_parser_arguments(self):
+        """Test that --idle-alert-grace and --idle-grace are supported."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        from core.herdr_watch import build_parser
+
+        parser = build_parser()
+        args = parser.parse_args(["start", "-c", "w0:p8", "-w", "worker1"])
+        self.assertEqual(args.idle_alert_grace, 300)
+
+        args2 = parser.parse_args(["start", "-c", "w0:p8", "-w", "worker1", "--idle-alert-grace", "600"])
+        self.assertEqual(args2.idle_alert_grace, 600)
+
+        args3 = parser.parse_args(["start", "-c", "w0:p8", "-w", "worker1", "--idle-grace", "120"])
+        self.assertEqual(args3.idle_alert_grace, 120)
+
+    def test_idle_alert_flag_mode_single_notification(self):
+        """Regression test: continuous idle in flag mode without delivery sends single alert and continues watching."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        import argparse
+        import logging
+        from unittest.mock import patch
+        from core.herdr_watch import check_and_handle_idle_alert
+
+        logger = logging.getLogger("test_idle_alert")
+        args = argparse.Namespace(
+            worker="worker1",
+            coordinator="w0:p8",
+            idle_alert_grace=300,
+            idle_alert_message=None,
+        )
+        task_state = {
+            "status": "running",
+            "worker": "worker1",
+            "coordinator": "w0:p8",
+            "group": "default",
+            "elapsed_seconds": 100,
+            "idle_alert": False,
+            "idle_seconds": 0,
+        }
+
+        with patch("core.herdr_watch.notify_coordinator", return_value=True) as mock_notify:
+            # 1. 刚进入 idle (t=100)
+            idle_start, sent = check_and_handle_idle_alert(
+                herdr_cmd=["herdr"],
+                args=args,
+                task_state=task_state,
+                mode="flag",
+                worker_status="idle",
+                completed=False,
+                idle_start_time=None,
+                idle_alert_sent=False,
+                logger=logger,
+                current_time=100.0,
+            )
+            self.assertEqual(idle_start, 100.0)
+            self.assertFalse(sent)
+            self.assertFalse(task_state["idle_alert"])
+            self.assertEqual(task_state["idle_seconds"], 0)
+            mock_notify.assert_not_called()
+
+            # 2. 未达到宽限 (t=300, idle 200s < 300s)
+            idle_start, sent = check_and_handle_idle_alert(
+                herdr_cmd=["herdr"],
+                args=args,
+                task_state=task_state,
+                mode="flag",
+                worker_status="idle",
+                completed=False,
+                idle_start_time=idle_start,
+                idle_alert_sent=sent,
+                logger=logger,
+                current_time=300.0,
+            )
+            self.assertEqual(idle_start, 100.0)
+            self.assertFalse(sent)
+            self.assertFalse(task_state["idle_alert"])
+            self.assertEqual(task_state["idle_seconds"], 200)
+            mock_notify.assert_not_called()
+
+            # 3. 达到宽限 (t=400, idle 300s == 300s) -> 触发单次提醒
+            idle_start, sent = check_and_handle_idle_alert(
+                herdr_cmd=["herdr"],
+                args=args,
+                task_state=task_state,
+                mode="flag",
+                worker_status="idle",
+                completed=False,
+                idle_start_time=idle_start,
+                idle_alert_sent=sent,
+                logger=logger,
+                current_time=400.0,
+            )
+            self.assertEqual(idle_start, 100.0)
+            self.assertTrue(sent)
+            self.assertTrue(task_state["idle_alert"])
+            self.assertEqual(task_state["idle_seconds"], 300)
+            mock_notify.assert_called_once()
+            called_msg = mock_notify.call_args[0][2]
+            self.assertIn("worker1", called_msg)
+            self.assertIn("idle", called_msg)
+            self.assertIn("核查", called_msg)
+            self.assertIn("继续保持监听", called_msg)
+
+            # 4. 继续持续 idle (t=450) -> 单次提醒机制生效，不再重复通知
+            idle_start, sent = check_and_handle_idle_alert(
+                herdr_cmd=["herdr"],
+                args=args,
+                task_state=task_state,
+                mode="flag",
+                worker_status="idle",
+                completed=False,
+                idle_start_time=idle_start,
+                idle_alert_sent=sent,
+                logger=logger,
+                current_time=450.0,
+            )
+            self.assertEqual(idle_start, 100.0)
+            self.assertTrue(sent)
+            self.assertTrue(task_state["idle_alert"])
+            self.assertEqual(task_state["idle_seconds"], 350)
+            self.assertEqual(mock_notify.call_count, 1)  # 保持单次提醒，不刷屏
+
+    def test_idle_alert_reset_on_working(self):
+        """Test that idle alert state resets when worker resumes working, and can re-alert if idle again."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        import argparse
+        import logging
+        from unittest.mock import patch
+        from core.herdr_watch import check_and_handle_idle_alert
+
+        logger = logging.getLogger("test_idle_reset")
+        args = argparse.Namespace(
+            worker="worker1",
+            coordinator="w0:p8",
+            idle_alert_grace=60,
+            idle_alert_message=None,
+        )
+        task_state = {
+            "status": "running",
+            "worker": "worker1",
+            "coordinator": "w0:p8",
+            "group": "default",
+            "idle_alert": True,
+            "idle_seconds": 80,
+            "idle_alert_message": "old alert",
+        }
+
+        # 模拟 Worker 状态恢复为 working
+        with patch("core.herdr_watch.notify_coordinator", return_value=True) as mock_notify:
+            idle_start, sent = check_and_handle_idle_alert(
+                herdr_cmd=["herdr"],
+                args=args,
+                task_state=task_state,
+                mode="flag",
+                worker_status="working",
+                completed=False,
+                idle_start_time=100.0,
+                idle_alert_sent=True,
+                logger=logger,
+                current_time=200.0,
+            )
+            self.assertIsNone(idle_start)
+            self.assertFalse(sent)
+            self.assertFalse(task_state["idle_alert"])
+            self.assertEqual(task_state["idle_seconds"], 0)
+            self.assertNotIn("idle_alert_message", task_state)
+            mock_notify.assert_not_called()
+
+            # Worker 之后再次变为空闲 (t=300)
+            idle_start, sent = check_and_handle_idle_alert(
+                herdr_cmd=["herdr"],
+                args=args,
+                task_state=task_state,
+                mode="flag",
+                worker_status="idle",
+                completed=False,
+                idle_start_time=idle_start,
+                idle_alert_sent=sent,
+                logger=logger,
+                current_time=300.0,
+            )
+            self.assertEqual(idle_start, 300.0)
+            self.assertFalse(sent)
+
+            # 再次达到宽限 (t=370, 70s >= 60s) -> 再次触发单次提醒
+            idle_start, sent = check_and_handle_idle_alert(
+                herdr_cmd=["herdr"],
+                args=args,
+                task_state=task_state,
+                mode="flag",
+                worker_status="idle",
+                completed=False,
+                idle_start_time=idle_start,
+                idle_alert_sent=sent,
+                logger=logger,
+                current_time=370.0,
+            )
+            self.assertTrue(task_state["idle_alert"])
+            self.assertTrue(sent)
+            mock_notify.assert_called_once()
+
+    def test_idle_alert_git_mode_and_done_status(self):
+        """Test idle alert triggers in git mode when worker status is done without delivery."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        import argparse
+        import logging
+        from unittest.mock import patch
+        from core.herdr_watch import check_and_handle_idle_alert
+
+        logger = logging.getLogger("test_git_idle")
+        args = argparse.Namespace(
+            worker="worker_git",
+            coordinator="w0:p8",
+            idle_alert_grace=120,
+            idle_alert_message=None,
+        )
+        task_state = {
+            "status": "running",
+            "worker": "worker_git",
+            "coordinator": "w0:p8",
+            "group": "default",
+            "idle_alert": False,
+            "idle_seconds": 0,
+        }
+
+        with patch("core.herdr_watch.notify_coordinator", return_value=True) as mock_notify:
+            idle_start, sent = check_and_handle_idle_alert(
+                herdr_cmd=["herdr"],
+                args=args,
+                task_state=task_state,
+                mode="git",
+                worker_status="done",
+                completed=False,
+                idle_start_time=10.0,
+                idle_alert_sent=False,
+                logger=logger,
+                current_time=140.0,  # idle 130s >= 120s
+            )
+            self.assertTrue(task_state["idle_alert"])
+            self.assertTrue(sent)
+            mock_notify.assert_called_once()
+            self.assertIn("git", mock_notify.call_args[0][2])
+
+    def test_idle_alert_no_false_positives_probing_cooling_blocked(self):
+        """Ensure probing, cooling, and blocked states do NOT falsely trigger idle alerts."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        import argparse
+        import logging
+        from unittest.mock import patch
+        from core.herdr_watch import check_and_handle_idle_alert
+
+        logger = logging.getLogger("test_no_false_positives")
+        args = argparse.Namespace(
+            worker="worker1",
+            coordinator="w0:p8",
+            idle_alert_grace=60,
+            idle_alert_message=None,
+        )
+
+        with patch("core.herdr_watch.notify_coordinator", return_value=True) as mock_notify:
+            # 1. 探活中 (probing)
+            task_probing = {"status": "probing", "worker": "worker1", "idle_alert": False, "idle_seconds": 0}
+            check_and_handle_idle_alert(
+                ["herdr"], args, task_probing, "flag", "idle", False, 10.0, False, logger, 200.0
+            )
+            self.assertFalse(task_probing["idle_alert"])
+            mock_notify.assert_not_called()
+
+            # 2. 冷却中 (cooling)
+            task_cooling = {"status": "cooling", "worker": "worker1", "idle_alert": False, "idle_seconds": 0}
+            check_and_handle_idle_alert(
+                ["herdr"], args, task_cooling, "flag", "idle", False, 10.0, False, logger, 200.0
+            )
+            self.assertFalse(task_cooling["idle_alert"])
+            mock_notify.assert_not_called()
+
+            # 3. 阻塞中 (blocked)
+            task_blocked = {"status": "running", "worker": "worker1", "idle_alert": False, "idle_seconds": 0}
+            check_and_handle_idle_alert(
+                ["herdr"], args, task_blocked, "flag", "blocked", False, 10.0, False, logger, 200.0
+            )
+            self.assertFalse(task_blocked["idle_alert"])
+            mock_notify.assert_not_called()
+
+            # 4. 交付已满足 (completed=True)
+            task_completed = {"status": "running", "worker": "worker1", "idle_alert": False, "idle_seconds": 0}
+            check_and_handle_idle_alert(
+                ["herdr"], args, task_completed, "flag", "idle", True, 10.0, False, logger, 200.0
+            )
+            self.assertFalse(task_completed["idle_alert"])
+            mock_notify.assert_not_called()
+
+    def test_cmd_ps_displays_abnormal_idle(self):
+        """Test cmd_ps displays [IDLE_WARN] and abnormal idle notice."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        import argparse
+        import io
+        from unittest.mock import patch
+        from core.herdr_watch import cmd_ps
+
+        sample_tasks = [
+            {
+                "worker": "normal_worker",
+                "group": "group_a",
+                "coordinator": "w0:p1",
+                "mode": "git",
+                "status": "running",
+                "pid": 1111,
+                "start_time": 1000.0,
+                "updated_at": 1050.0,
+                "worker_status": "working",
+                "idle_alert": False,
+            },
+            {
+                "worker": "idle_worker",
+                "group": "group_b",
+                "coordinator": "w0:p2",
+                "mode": "flag",
+                "status": "running",
+                "pid": 2222,
+                "start_time": 1000.0,
+                "updated_at": 1400.0,
+                "worker_status": "idle",
+                "idle_alert": True,
+                "idle_seconds": 360,
+            },
+        ]
+
+        with patch("core.herdr_watch.list_all_tasks", return_value=sample_tasks):
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                ret = cmd_ps(argparse.Namespace(all=True, group=None, json=False))
+            out = buf.getvalue()
+            self.assertEqual(ret, 0)
+            self.assertIn("IDLE_WARN", out)
+            self.assertIn("异常闲置", out)
+            self.assertIn("6m00s", out)
+
+    def test_idle_alert_timeout_zero_still_fires_and_keeps_watching(self):
+        """Test that timeout=0 still allows idle alert to fire and continue watching."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        import argparse
+        import logging
+        from unittest.mock import patch
+        from core.herdr_watch import check_and_handle_idle_alert
+
+        logger = logging.getLogger("test_timeout_zero")
+        args = argparse.Namespace(
+            worker="worker_t0",
+            coordinator="w0:p8",
+            timeout=0,  # 无限超时
+            idle_alert_grace=100,
+            idle_alert_message=None,
+        )
+        task_state = {
+            "status": "running",
+            "worker": "worker_t0",
+            "coordinator": "w0:p8",
+            "group": "default",
+            "timeout": 0,
+            "idle_alert": False,
+            "idle_seconds": 0,
+        }
+
+        with patch("core.herdr_watch.notify_coordinator", return_value=True) as mock_notify:
+            # 持续 idle 超过 100s
+            idle_start, sent = check_and_handle_idle_alert(
+                herdr_cmd=["herdr"],
+                args=args,
+                task_state=task_state,
+                mode="flag",
+                worker_status="idle",
+                completed=False,
+                idle_start_time=10.0,
+                idle_alert_sent=False,
+                logger=logger,
+                current_time=120.0,  # idle 110s >= 100s
+            )
+            # 告警触发但看门狗仍保持 running (不认定失败退出)
+            self.assertTrue(task_state["idle_alert"])
+            self.assertEqual(task_state["status"], "running")
+            self.assertTrue(sent)
+            mock_notify.assert_called_once()
+            self.assertIn("继续保持监听", mock_notify.call_args[0][2])
+
+    def test_idle_alert_brief_idle_no_alert(self):
+        """Test that brief idle (e.g. background tasks or short pauses) does not trigger false alerts."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        import argparse
+        import logging
+        from unittest.mock import patch
+        from core.herdr_watch import check_and_handle_idle_alert
+
+        logger = logging.getLogger("test_brief_idle")
+        args = argparse.Namespace(
+            worker="worker_bg",
+            coordinator="w0:p8",
+            idle_alert_grace=300,
+            idle_alert_message=None,
+        )
+        task_state = {
+            "status": "running",
+            "worker": "worker_bg",
+            "coordinator": "w0:p8",
+            "group": "default",
+            "idle_alert": False,
+            "idle_seconds": 0,
+        }
+
+        with patch("core.herdr_watch.notify_coordinator", return_value=True) as mock_notify:
+            # 短暂 idle 60s (< 300s)
+            idle_start, sent = check_and_handle_idle_alert(
+                herdr_cmd=["herdr"],
+                args=args,
+                task_state=task_state,
+                mode="flag",
+                worker_status="idle",
+                completed=False,
+                idle_start_time=100.0,
+                idle_alert_sent=False,
+                logger=logger,
+                current_time=160.0,
+            )
+            self.assertFalse(task_state["idle_alert"])
+            self.assertFalse(sent)
+            mock_notify.assert_not_called()
+
+            # 后台任务完成，Worker 恢复 working
+            idle_start, sent = check_and_handle_idle_alert(
+                herdr_cmd=["herdr"],
+                args=args,
+                task_state=task_state,
+                mode="flag",
+                worker_status="working",
+                completed=False,
+                idle_start_time=idle_start,
+                idle_alert_sent=sent,
+                logger=logger,
+                current_time=170.0,
+            )
+            self.assertIsNone(idle_start)
+            self.assertFalse(sent)
+            self.assertFalse(task_state["idle_alert"])
+            self.assertEqual(task_state["idle_seconds"], 0)
+            mock_notify.assert_not_called()
+
+    def test_idle_alert_completed_clears_idle(self):
+        """Test that when delivery is met (completed=True), idle alert state is cleared."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        import argparse
+        import logging
+        from unittest.mock import patch
+        from core.herdr_watch import check_and_handle_idle_alert
+
+        logger = logging.getLogger("test_completed_clears_idle")
+        args = argparse.Namespace(
+            worker="worker1",
+            coordinator="w0:p8",
+            idle_alert_grace=60,
+            idle_alert_message=None,
+        )
+        task_state = {
+            "status": "running",
+            "worker": "worker1",
+            "coordinator": "w0:p8",
+            "group": "default",
+            "idle_alert": True,
+            "idle_seconds": 120,
+        }
+
+        idle_start, sent = check_and_handle_idle_alert(
+            herdr_cmd=["herdr"],
+            args=args,
+            task_state=task_state,
+            mode="flag",
+            worker_status="idle",
+            completed=True,  # 成功交付
+            idle_start_time=10.0,
+            idle_alert_sent=True,
+            logger=logger,
+            current_time=130.0,
+        )
+        self.assertIsNone(idle_start)
+        self.assertFalse(sent)
+        self.assertFalse(task_state["idle_alert"])
+        self.assertEqual(task_state["idle_seconds"], 0)
 
 
 if __name__ == "__main__":

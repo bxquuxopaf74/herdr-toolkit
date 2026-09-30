@@ -2002,6 +2002,116 @@ def setup_logger(log_file: Optional[str] = None) -> logging.Logger:
 
 
 # ==============================================================================
+# Worker 持续异常闲置检测与单次提醒
+# ==============================================================================
+
+def check_and_handle_idle_alert(
+    herdr_cmd: list[str],
+    args: argparse.Namespace,
+    task_state: dict[str, Any],
+    mode: str,
+    worker_status: str,
+    completed: bool,
+    idle_start_time: Optional[float],
+    idle_alert_sent: bool,
+    logger: logging.Logger,
+    current_time: Optional[float] = None,
+) -> tuple[Optional[float], bool]:
+    """
+    检查并处理 Worker 持续 idle/done 的异常闲置告警。
+
+    规则与要求：
+    1. 交付已满足 (completed=True) 或任务处于 probing/cooling 状态：重置闲置计数与告警，不误报。
+    2. Worker 处于 blocked 状态：交由专门的解卡/阻塞逻辑处理，重置闲置计数，不误报。
+    3. Worker 处于 working 状态：重置闲置计数与单次告警状态（恢复 working 后重置）。
+    4. 模式为 flag 或 git 且交付未满足：
+       - 若 Worker 持续处于 idle 或 done 状态超过可配置宽限 (idle_alert_grace)：
+         向 Coordinator 发送单次核查提醒（不自动认定失败，保持继续监听）；
+         在 task_state 中标记 idle_alert = True 与 idle_seconds；
+       - 若持续闲置未达到宽限，累计 idle_seconds，不触发告警。
+    5. 支持 timeout=0 仍正常工作。
+    6. 返回更新后的 (idle_start_time, idle_alert_sent)。
+    """
+    now = time.time() if current_time is None else current_time
+    grace = getattr(args, "idle_alert_grace", 300)
+
+    # 1. 若任务已完成、或处于探活/冷却状态，重置闲置状态，不报异常闲置
+    is_probing_or_cooling = task_state.get("status") in ("probing", "cooling")
+    if completed or is_probing_or_cooling:
+        task_state["idle_alert"] = False
+        task_state["idle_seconds"] = 0
+        return None, False
+
+    # 2. 若 Worker 处于 blocked 状态，交由专门的解卡/阻塞逻辑处理，不误报
+    if worker_status == "blocked":
+        task_state["idle_alert"] = False
+        task_state["idle_seconds"] = 0
+        return None, False
+
+    # 3. 若 Worker 恢复为 working 状态，重置计时与告警标记（恢复 working 后重置）
+    if worker_status == "working":
+        if task_state.get("idle_alert") or idle_alert_sent or idle_start_time is not None:
+            logger.info(f"Worker [{args.worker}] 状态已恢复为 working，重置闲置告警与计时。")
+        task_state["idle_alert"] = False
+        task_state["idle_seconds"] = 0
+        task_state.pop("idle_alert_message", None)
+        return None, False
+
+    # 4. 仅在 flag 或 git 模式下且交付未满足时，针对持续 idle/done 执行闲置告警
+    if mode in ("flag", "git") and worker_status in ("idle", "done") and grace > 0:
+        if idle_start_time is None:
+            idle_start_time = now
+            task_state["idle_seconds"] = 0
+            return idle_start_time, False
+
+        idle_seconds = max(0.0, now - idle_start_time)
+        task_state["idle_seconds"] = int(idle_seconds)
+
+        if idle_seconds >= grace:
+            task_state["idle_alert"] = True
+            if not idle_alert_sent:
+                idle_elapsed_str = format_duration(idle_seconds)
+                idle_grace_str = format_duration(grace)
+                default_tpl = (
+                    "Herdr 监控闲置提醒：Worker [{worker}] 处于 {worker_status} 状态已持续 {idle_elapsed}"
+                    "（超过宽限 {idle_grace}），且交付条件（模式: {mode}）未满足。"
+                    "可能正在执行后台任务、发生意外中断或等待交互，请核查该 Agent 状态（看门狗将继续保持监听）。"
+                )
+                tpl = getattr(args, "idle_alert_message", None) or default_tpl
+                group = str(task_state.get("group", "default"))
+                elapsed_str = format_duration(task_state.get("elapsed_seconds", 0))
+                idle_msg = (
+                    tpl.replace("{worker}", str(args.worker))
+                    .replace("{coordinator}", str(args.coordinator))
+                    .replace("{group}", group)
+                    .replace("{worker_status}", str(worker_status))
+                    .replace("{idle_elapsed}", idle_elapsed_str)
+                    .replace("{idle_grace}", idle_grace_str)
+                    .replace("{mode}", str(mode))
+                    .replace("{elapsed}", elapsed_str)
+                )
+
+                logger.warning(
+                    f"Worker [{args.worker}] 持续 {worker_status} 达 {idle_elapsed_str}（超限 {idle_grace_str}）且未交付，向 Coordinator 发送闲置提醒..."
+                )
+                notified = notify_coordinator(herdr_cmd, args.coordinator, idle_msg, logger)
+                task_state["idle_alert_sent"] = True
+                task_state["idle_alert_time"] = now
+                task_state["idle_alert_message"] = idle_msg
+                task_state["notification_delivered"] = notified
+                task_state["notification_status"] = "delivered" if notified else "failed"
+                if not notified:
+                    logger.error(f"【通知送达失败】Worker 闲置提醒无法送达 Coordinator [{args.coordinator}]！")
+                else:
+                    logger.info(f"【通知已送达】Worker 闲置提醒已送达 Coordinator [{args.coordinator}]。")
+                idle_alert_sent = True
+
+        return idle_start_time, idle_alert_sent
+
+    return idle_start_time, idle_alert_sent
+
+
+# ==============================================================================
 # 状态持久化与注册表 (State Registry)
 # ==============================================================================
 
@@ -2142,10 +2252,16 @@ def cmd_ps(args: argparse.Namespace) -> int:
                 w_status = t.get("worker_status", "-")
                 detail = f"worker: {w_status}"
 
+        if t.get("idle_alert"):
+            idle_s = t.get("idle_seconds", 0)
+            idle_str = format_duration(idle_s) if idle_s else ""
+            idle_tag = f"[异常闲置: 持续 {idle_str} (待核查)]" if idle_str else "[异常闲置: 待核查]"
+            detail = f"{idle_tag} {detail}"
+
         if t.get("notification_status") == "failed":
             detail = f"[通知未送达] {detail}"
 
-        status_display = f"[{status}]"
+        status_display = "[IDLE_WARN]" if (t.get("idle_alert") and status == "RUNNING") else f"[{status}]"
         safe_print(f"{worker:<16} {group:<16} {coordinator:<18} {mode:<7} {status_display:<11} {elapsed_str:<9} {pid:<7} {detail}")
 
     safe_print("=" * 105)
@@ -2472,6 +2588,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         "start_time_iso": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "timeout": args.timeout,
         "interval": args.interval,
+        "idle_alert_grace": getattr(args, "idle_alert_grace", 300),
+        "idle_alert": False,
+        "idle_seconds": 0,
         "elapsed_seconds": 0,
         "paused_seconds": 0,
         "total_elapsed_seconds": 0,
@@ -2522,6 +2641,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     unblock_attempts = 0
     paused_seconds = float(task_state.get("paused_seconds", 0.0))
     last_loop_time = time.time()
+    idle_start_time: Optional[float] = None
+    idle_alert_sent = False
 
     while True:
         # 支持外部 takeover 动态更新监工
@@ -2541,6 +2662,10 @@ def cmd_start(args: argparse.Namespace) -> int:
         if is_probing_or_cooling:
             paused_seconds += loop_delta
             task_state["paused_seconds"] = int(paused_seconds)
+            idle_start_time = None
+            idle_alert_sent = False
+            task_state["idle_alert"] = False
+            task_state["idle_seconds"] = 0
 
         elapsed = max(0.0, (loop_now - start_time) - paused_seconds)
         task_state["elapsed_seconds"] = int(elapsed)
@@ -2567,6 +2692,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         worker_info = get_agent_info(herdr_cmd, args.worker)
         worker_status = worker_info.get("status", "unknown")
         task_state["worker_status"] = worker_status
+        if worker_status == "working" and not has_seen_working:
+            has_seen_working = True
+            logger.info(f"已观测到 Worker [{args.worker}] 进入 working 状态...")
 
         # 统一探针：如果当前处于 PROBING 状态（心跳探针），执行定时探活与自动接续
         if task_state.get("status") == "probing":
@@ -2934,6 +3062,18 @@ def cmd_start(args: argparse.Namespace) -> int:
                 completed = True
                 logger.info(f"Worker [{args.worker}] 经过启动宽限期（{int(elapsed)}s）保持 idle，判定为任务完成")
 
+        idle_start_time, idle_alert_sent = check_and_handle_idle_alert(
+            herdr_cmd=herdr_cmd,
+            args=args,
+            task_state=task_state,
+            mode=mode,
+            worker_status=worker_status,
+            completed=completed,
+            idle_start_time=idle_start_time,
+            idle_alert_sent=idle_alert_sent,
+            logger=logger,
+        )
+
         save_task_state(task_state)
 
         if completed:
@@ -3078,6 +3218,17 @@ def build_parser() -> argparse.ArgumentParser:
             "--no-probe",
             action="store_true",
             help="禁用自动心跳探针功能（退回冷却时间死等模式）",
+        )
+        p.add_argument(
+            "--idle-alert-grace",
+            "--idle-grace",
+            type=int,
+            default=300,
+            help="Worker 处于 idle/done 且交付未满足时的异常闲置告警宽限秒数 (默认 300 秒 = 5 分钟，0 或负数表示禁用)",
+        )
+        p.add_argument(
+            "--idle-alert-message",
+            help="Worker 持续异常闲置时的提醒通知模板（支持 {worker}, {coordinator}, {group}, {worker_status}, {idle_elapsed}, {idle_grace}, {mode}, {elapsed} 插值）",
         )
 
     p_start = subparsers.add_parser("start", help="启动看门狗后台监听")

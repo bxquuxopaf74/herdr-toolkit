@@ -125,7 +125,7 @@ herdr-watch --coordinator "$HERDR_PANE_ID" --worker "<worker_name>" \
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `herdr-watch ps` (或 `list`) | 查看当前活跃的任务列表（含 `[RUNNING]` 与 `[COOLING]` 冷却中任务）、耗时/倒计时等 |
+| `herdr-watch ps` (或 `list`) | 查看当前活跃的任务列表（含 `[RUNNING]`、`[COOLING]` 冷却中与 `[IDLE_WARN]` 异常闲置任务）、耗时/倒计时等 |
 | `herdr-watch ps -a` | 查看包含历史已完成、已终止的任务全量大盘 |
 | `herdr-watch ps -g <group>` | 仅查看指定分组/项目下的看门狗任务 |
 | `herdr-watch top` | 终端交互式动态刷新大盘（按 `Ctrl+C` 退出） |
@@ -246,6 +246,20 @@ herdr-watch --coordinator "$HERDR_PANE_ID" --worker "<worker_name>" \
 
 ---
 
+## 未交付异常闲置告警与核查机制（防无限 RUNNING）
+
+在 `flag` 或 `git` 交付模式下，当 Worker 处于 `idle` 或 `done` 状态且交付条件（新 Commit 且 Clean、或目标标志文件）尚未满足时：
+- **历史痛点**：若 Worker 意外中断、未生成 `.ok` / `.fail` 标志或未提交代码，原有看门狗会无限保持 `RUNNING`，主控收不到任何通知；若设置了 `timeout=0` 更会永久静默挂死。
+- **异常闲置自动提醒**：若 Worker 持续处于 `idle` 或 `done` 状态超过可配置宽限（`--idle-alert-grace` / `--idle-grace`，默认 300 秒 = 5 分钟）：
+  - 看门狗向 Coordinator **单次注入提醒通知**，提示检查 Worker 状态（可能在运行后台任务、发生意外中断或等待交互）；
+  - **继续监听不认定失败**：考虑到测试或后台任务可能导致短暂停顿，告警仅要求主控核查，看门狗**不会自动将任务标记为失败或退出**，继续保持后台监听；
+  - **恢复 working 后自动重置**：一旦 Worker 重新进入 `working` 状态，异常闲置计数与告警标记自动清零；若后续再次闲置超限，将重新发起单次提醒；
+  - **看板醒目显示**：`herdr-watch ps` / `top` 看板中，状态列醒目标注为 `[IDLE_WARN]`，详情列显示 `[异常闲置: 持续 XmXs (待核查)]`；
+  - **防误报机制**：当任务处于限流冷却（`COOLING`）、心跳探活（`PROBING`）或终端阻断（`blocked`）状态时，不触发闲置告警；
+  - **长挂机兼容**：即便指定 `--timeout 0`（无限工时），闲置告警机制仍独立生效。
+
+---
+
 ## 日志隔离规范
 
 为了避免多项目、多 Agent 协作时日志混淆，系统默认实施**层级化日志隔离**：
@@ -268,6 +282,8 @@ herdr-watch --coordinator "$HERDR_PANE_ID" --worker "<worker_name>" \
 | `--base-commit` | 否 | 基线 Commit Hash（未填则自动获取当前 HEAD） |
 | `--flag-file` | 否 | 成功标志文件路径，文件更新时判定完成 |
 | `--failure-flag-file` | 否 | 失败标志文件路径，文件更新时按失败/阻塞结果通知 |
+| `--idle-alert-grace` (别名 `--idle-grace`) | 否 | Worker 处于 `idle`/`done` 且交付未满足时的异常闲置告警宽限秒数（默认 300 秒 = 5 分钟，设为 0 表示禁用） |
+| `--idle-alert-message` | 否 | Worker 持续异常闲置时的自定义提醒通知模板 |
 | `--daemon, -d` | 否 | **强烈推荐**，后台静默运行并立即返回 |
 | `--force` | 否 | 强制覆盖已有同名 Worker 的看门狗进程 |
 | `--timeout` | 否 | 最大超时秒数（默认 7200 = 2小时；**传 `0` 表示无限超时**，适合周末/夜间挂机） |
