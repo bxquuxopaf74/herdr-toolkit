@@ -13,7 +13,8 @@ description: "Launch, split panes, and manage AI CLI agents in Herdr with full a
 
 1. **环境自省与视口对齐（严禁跨环境盲操）**：
    - 在 Windows + WSL 双轨环境中，两端各拥有独立的 Herdr Server 实例与 Unix/Named Pipe Socket，彼此状态完全隔离！
-   - 开窗或调度前，**必须先执行双端工作区探针**，比对当前项目与激活焦点（`focused: true`），严禁在用户看不到的后台另一侧静默建窗。
+   - **宿主 Shell 平台自省（核心铁律）**：主控首先自省当前执行环境。若当前在 **Linux / WSL 本机 shell**（如 WSL bash、Linux bash/zsh），**直接使用本机 `herdr` 命令**，严禁误调用 `wsl -e` 或 `wsl.exe`；仅当主控运行在 **Windows PowerShell** 时，才允许且必要使用 `wsl.exe` 进行跨环境探测与执行。
+   - 严禁在用户看不到的后台另一侧静默建窗。
 2. **显式呈现优先（Tab Label 优于隐形分屏）**：
    - 多 Agent 协同、算法/方案竞技、测试对比或需要人类用户肉眼查验解题过程的任务，**必须优先使用独立标签页（`herdr tab create --label <name>`）**。
    - 显式标签能够立即在用户终端顶部的标签栏中渲染出 `1 | 2: agy | 3: cxd`，且各 Agent 独占完整终端宽度，避免小分屏挤压引发 TUI 渲染崩溃。
@@ -50,47 +51,61 @@ description: "Launch, split panes, and manage AI CLI agents in Herdr with full a
 
 ```mermaid
 flowchart TD
-    A["主控接收开窗/调度指令"] --> B["第 0 步：双端探针 (Dual-Probe)"]
-    B --> C{"比对 Win 与 WSL 工作区指纹"}
-    C -->|"WSL 端存在匹配且 focused"| D["锁定 WSL 通道<br/>前缀: wsl -e bash -ic '...'"]
-    C -->|"Win 端存在匹配且 focused"| E["锁定 Windows 原生通道<br/>前缀: herdr ..."]
-    D --> F["第 1 步：拓扑感知与防重入"]
-    E --> F
-    F --> G{"任务性质判定"}
-    G -->|"独立展示 / 竞赛 / 需肉眼查验"| H["第 2 步 方式 A：创建独立显式 Tab<br/>herdr tab create --label <name>"]
-    G -->|"轻量日常协助 / 单页多视口"| I["第 2 步 方式 B：拆分 Pane 并命名<br/>herdr pane split + rename + hsync"]
-    H --> J["第 3 步：全授权拉起 Worker (cxd/cby/...)"]
-    I --> J
-    J --> K["第 4 步：投递纯净业务 Prompt"]
-    K --> L["第 5 步：启动 herdr-watch 守护并退出回合"]
+    A["主控接收开窗/调度指令"] --> B["第 0 步：环境感知与视口通道裁决"]
+    B --> C{"主控当前宿主 Shell 平台？"}
+    C -->|"Linux / WSL 本机 Shell"| D["锁定本机通道：直接 herdr ...<br/>（严禁误调用 wsl -e）"]
+    C -->|"Windows PowerShell"| E{"视口通道裁决：Win 还是 WSL 前台？"}
+    E -->|"WSL 端匹配且 focused"| F["锁定 WSL 通道<br/>前缀: wsl.exe -e bash -ic '...'"]
+    E -->|"Win 端匹配且 focused"| G["锁定 Windows 原生通道<br/>前缀: herdr ..."]
+    D --> H["第 1 步：拓扑感知与防重入"]
+    F --> H
+    G --> H
+    H --> I{"任务性质判定"}
+    I -->|"独立展示 / 竞赛 / 需肉眼查验"| J["第 2 步 方式 A：创建独立显式 Tab<br/>herdr tab create --label <name>"]
+    I -->|"轻量日常协助 / 单页多视口"| K["第 2 步 方式 B：拆分 Pane 并命名<br/>herdr pane split + rename + hsync"]
+    J --> L["第 3 步：全授权拉起 Worker (cxd/cby/...)"]
+    K --> L
+    L --> M["第 4 步：投递纯净业务 Prompt"]
+    M --> N["第 5 步：启动 herdr-watch 守护并退出回合"]
 ```
 
 ---
 
 ### 第 0 步：环境探针与视口通道裁决（关键！）
 
-在执行任何 Herdr 指令前，必须判定用户当前的界面究竟连接在 **Windows** 还是 **WSL**：
+在执行任何 Herdr 指令前，主控必须自省当前所在的宿主 Shell 平台，并确定通信通道：
 
-```bash
-# 1. 查询 Windows 原生 Herdr 拓扑
-herdr workspace list
+#### 场景 A：主控运行在 Linux / WSL 本机 Shell（如 WSL bash、Linux bash/zsh）
+- **核心纪律**：**本机 shell 直接使用 `herdr` 命令，严禁误调用 `wsl -e` 或 `wsl.exe`！**
+- **拓扑查询**：
+  ```bash
+  # 本机 shell 直接查询，无任何 wsl 前缀
+  herdr workspace list
+  ```
+- **执行规范**：
+  - 后续所有开窗、拆分、拉起、Prompt 指令均直接执行 `herdr ...`；
+  - 工作路径保持 Linux/WSL 原生路径格式（如 `/home/ubuntu/...`、`/mnt/d/...`）；
+  - Worker 直接调用预置别名（`cxd`, `cby`, `piy`, `agy` 等）。
 
-# 2. 查询 WSL 内部 Herdr 拓扑
-wsl -e bash -ic 'herdr workspace list'
-```
+#### 场景 B：主控运行在 Windows PowerShell
+- **核心纪律**：两端各拥有独立的 Herdr Server 实例，需通过双端探针判定用户当前前台视口（**仅 Windows PowerShell 可使用 `wsl.exe`**）：
+  ```powershell
+  # 1. 查询 Windows 原生 Herdr 拓扑
+  herdr workspace list
 
-#### 裁决规则：
-1. **项目名称与焦点匹配（最高优先级）**：比对当前项目目录名与两端返回的 `label`，且重点观察 `focused: true` 的活跃工作区。
-   - 若 WSL 端的某个工作区 label 匹配当前项目且用户正聚焦于此，则**通道绑定为 WSL**；
-   - 若 Windows 端的某个工作区 label 匹配且聚焦，则**通道绑定为 Windows**。
-2. **通道执行规范**：
-   - **绑定为 WSL 时**：
-     - 所有 Herdr 命令必须加上前缀：`wsl -e bash -ic "herdr ..."`
-     - 工作路径转为 WSL 格式（如 `/mnt/d/...`）
-     - Worker 直接调用 WSL 预置别名（`cxd`, `cby`, `piy`, `agy` 等）
-   - **绑定为 Windows 时**：
-     - 直接在 PowerShell 执行 `herdr ...`
-     - 工作路径保持 Windows 原生格式（如 `D:\...`）
+  # 2. 查询 WSL 内部 Herdr 拓扑（仅 Windows PowerShell 下使用 wsl.exe）
+  wsl.exe -e bash -ic 'herdr workspace list'
+  ```
+- **裁决规则**：
+  1. **比对项目名称与焦点**：比对当前项目目录名与两端返回的 `label`，重点观察 `focused: true` 的活跃工作区。
+  2. **通道执行规范**：
+     - **若判定前台绑定为 WSL**：
+       - 所有 Herdr 命令必须加上前缀：`wsl.exe -e bash -ic "herdr ..."`
+       - 工作路径转为 WSL 格式（如 `/mnt/d/...`）
+       - Worker 调用 WSL 预置别名（`cxd`, `cby`, `piy`, `agy` 等）
+     - **若判定前台绑定为 Windows**：
+       - 直接在 PowerShell 执行 `herdr ...`
+       - 工作路径保持 Windows 原生格式（如 `D:\...`）
 
 ---
 
@@ -218,9 +233,10 @@ herdr-watch --coordinator "$HERDR_PANE_ID" --worker "<worker_name>" --worktree "
 1. **用户反馈“看不到新窗口 / 界面没有任何变化”**：
    - **根因**：发生跨环境错位！主控将命令发送到了未连接前台界面的 Herdr 实例（例如主控在 Windows 执行了指令，而用户的 Windows Terminal 前台实际运行在 WSL 内的 Herdr 客户端）。
    - **自愈**：
-     1. 立即执行“第 0 步”双端探针，检查 WSL 和 Windows 两端的 `herdr workspace list`；
-     2. 找到包含用户当前项目、且当前状态为活跃的前台 `workspace_id`；
-     3. 切换为对应通道（如 `wsl -e bash -ic '...'`），重新创建带 `--label` 的 Tab。
+     1. 自省当前宿主 Shell：若在 Linux / WSL 本机 shell，确保直接使用本机 `herdr`，严禁误调用 `wsl -e`；
+     2. 若在 Windows PowerShell，执行“第 0 步”双端探针，比对 WSL 和 Windows 两端的 `herdr workspace list`；
+     3. 找到包含用户当前项目、且当前状态为活跃的前台 `workspace_id`；
+     4. 切换为对应通道（Windows PowerShell 下若目标为 WSL 前台使用 `wsl.exe -e bash -ic '...'`；若主控在 Linux/WSL 则直接使用 `herdr ...`），重新创建带 `--label` 的 Tab。
 2. **遇到 `PermissionDenied (Operation not permitted)`**：
    - 现象：Codex 访问 `herdr.sock` 报错。
    - 原因：未以全授权模式启动，触发了受限 Linux 沙箱。

@@ -79,18 +79,21 @@ Herdr 看门狗 `herdr_watch.py` 内部实现了针对各主流模型（Claude�
 如果主控在 Windows PowerShell 下直接调用了 `herdr`，创建的 Tab/Pane 均属于 Windows Herdr 实例；而如果人类用户此时正通过 Windows Terminal 打开 WSL 并在其内部运行 Herdr 客户端，两端数据互不相通，导致前台没有任何视觉变化。
 
 ### 解决办法
-1. **双端探针排查**：
-   ```bash
-   # Windows 探针
-   herdr workspace list
-   # WSL 探针
-   wsl -e bash -ic 'herdr workspace list'
-   ```
+1. **宿主环境识别与双端探针排查**：
+   - **若主控处于 Linux / WSL 本机 shell**：直接调用本机 `herdr workspace list`，严禁误调用 `wsl -e`；
+   - **若主控处于 Windows PowerShell**：通过双端探针排查前台活跃视口（仅 Windows PowerShell 下使用 `wsl.exe`）：
+     ```powershell
+     # Windows 探针
+     herdr workspace list
+     # WSL 探针
+     wsl.exe -e bash -ic 'herdr workspace list'
+     ```
 2. **锁定前台活跃实例**：
    观察返回结果中 `focused: true` 以及 `label` 与当前项目相匹配的工作区。
 3. **切换至对应执行通道**：
-   - 若用户的界面在 WSL，主控后续所有命令必须前置 `wsl -e bash -ic "herdr ..."`；
-   - 若用户的界面在 Windows，则走原生 PowerShell。
+   - 若主控在 Linux / WSL 本机 shell：直接执行 `herdr ...`；
+   - 若主控在 Windows PowerShell 且用户的界面在 WSL：后续所有命令前置 `wsl.exe -e bash -ic "herdr ..."`；
+   - 若主控在 Windows PowerShell 且用户的界面在 Windows：直接走原生 PowerShell `herdr ...`。
 4. **优先使用显式标签页（`tab create --label`）**：
    对于竞技、测试或需要用户检查的任务，严禁仅做隐形分屏，必须创建带 `--label` 的独立 Tab，确保用户终端顶部即时渲染出清晰的标签卡。
 

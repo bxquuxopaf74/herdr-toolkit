@@ -84,12 +84,15 @@ chmod +x *.sh
 
 作为主控模型（如 Antigravity / Claude / Codex），在需要调度 Worker 时：
 
-### 0. 双端视口探针（锁定 Windows 还是 WSL 前台）
+### 0. 环境感知与视口通道裁决
 ```bash
-# 同时探测两端活跃工作区，匹配当前项目与 focused: true
+# 场景 A：若主控在 Linux/WSL 本机 shell，直接执行 herdr（严禁误调用 wsl -e）：
 herdr workspace list
-wsl -e bash -ic 'herdr workspace list'
-# 锁定为 WSL 时后续命令前置 wsl -e bash -ic "..."；锁定为 Windows 时走原生
+
+# 场景 B：仅当主控在 Windows PowerShell 时，通过双端探针锁定前台：
+herdr workspace list
+wsl.exe -e bash -ic 'herdr workspace list'
+# 锁定为 WSL 时后续命令前置 wsl.exe -e bash -ic "..."；锁定为 Windows 时走原生
 ```
 
 ### 1. 显式开窗或拆分窗格

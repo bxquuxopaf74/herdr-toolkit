@@ -111,6 +111,10 @@ class TestHerdrToolkit(unittest.TestCase):
         self.assertIn("takeover", runner_skill)
         self.assertIn("agent_not_found", runner_skill)
         self.assertIn("pane_id", runner_skill)
+        self.assertIn("本机 shell 直接", runner_skill)
+        self.assertIn("严禁误调用 wsl -e", runner_skill)
+        self.assertIn("Windows PowerShell", runner_skill)
+        self.assertIn("wsl.exe", runner_skill)
 
         # Watch skill assertions
         self.assertIn("HERDR_PANE_ID", watch_skill)
@@ -121,6 +125,35 @@ class TestHerdrToolkit(unittest.TestCase):
         self.assertIn("idle-alert-grace", watch_skill)
         self.assertIn("异常闲置", watch_skill)
         self.assertIn("IDLE_WARN", watch_skill)
+
+    def test_native_platform_sop_and_watch_core_discipline(self):
+        """Ensure native platform discipline: Linux/WSL directly uses herdr without wsl -e, and watch core has no wsl -e calls."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        from unittest.mock import patch
+        from core.herdr_watch import resolve_herdr_cmd
+
+        # 1. 验证 core/herdr_watch.py 和 bin/herdr-watch 绝无 wsl -e 调用
+        core_watch_content = (TOOLKIT_ROOT / "core" / "herdr_watch.py").read_text(encoding="utf-8")
+        bin_watch_content = (TOOLKIT_ROOT / "bin" / "herdr-watch").read_text(encoding="utf-8")
+        self.assertNotIn("wsl -e", core_watch_content)
+        self.assertNotIn("wsl.exe -e", core_watch_content)
+        self.assertNotIn("wsl -e", bin_watch_content)
+        self.assertNotIn("wsl.exe", bin_watch_content)
+
+        # 2. 验证 Linux / WSL 下 resolve_herdr_cmd 返回原生 herdr，绝不包含 wsl 命令包装
+        with patch("sys.platform", "linux"):
+            with patch("os.path.exists", side_effect=lambda p: p == "/home/ubuntu/.local/bin/herdr"):
+                cmd = resolve_herdr_cmd()
+                self.assertEqual(cmd, ["/home/ubuntu/.local/bin/herdr"])
+                self.assertFalse(any("wsl" in part for part in cmd))
+
+        # 3. 验证 README.md 和 docs/03-troubleshooting.md 严格遵循本机直接 herdr、仅 Windows PowerShell 可使用 wsl.exe 规范
+        readme_content = (TOOLKIT_ROOT / "README.md").read_text(encoding="utf-8")
+        trouble_content = (TOOLKIT_ROOT / "docs" / "03-troubleshooting.md").read_text(encoding="utf-8")
+        self.assertIn("严禁误调用 wsl -e", readme_content)
+        self.assertIn("严禁误调用 `wsl -e`", trouble_content)
+        self.assertIn("仅当主控在 Windows PowerShell 时", readme_content)
+        self.assertIn("仅 Windows PowerShell 下使用 `wsl.exe`", trouble_content)
 
     def test_is_pane_id_format(self):
         """Test is_pane_id_format detection."""
