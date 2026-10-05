@@ -4,6 +4,7 @@
 import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -115,6 +116,8 @@ class TestHerdrToolkit(unittest.TestCase):
         self.assertIn("严禁误调用 wsl -e", runner_skill)
         self.assertIn("Windows PowerShell", runner_skill)
         self.assertIn("wsl.exe", runner_skill)
+        self.assertIn("优雅降级", runner_skill)
+        self.assertIn("不把单端探针失败当任务失败", runner_skill)
 
         # Watch skill assertions
         self.assertIn("HERDR_PANE_ID", watch_skill)
@@ -140,20 +143,71 @@ class TestHerdrToolkit(unittest.TestCase):
         self.assertNotIn("wsl -e", bin_watch_content)
         self.assertNotIn("wsl.exe", bin_watch_content)
 
-        # 2. 验证 Linux / WSL 下 resolve_herdr_cmd 返回原生 herdr，绝不包含 wsl 命令包装
-        with patch("sys.platform", "linux"):
-            with patch("os.path.exists", side_effect=lambda p: p == "/home/ubuntu/.local/bin/herdr"):
-                cmd = resolve_herdr_cmd()
-                self.assertEqual(cmd, ["/home/ubuntu/.local/bin/herdr"])
-                self.assertFalse(any("wsl" in part for part in cmd))
+        # 2. 验证 Linux / WSL 下 resolve_herdr_cmd 返回原生 herdr，动态路径测试且绝不包含 wsl 命令包装
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            fake_herdr_bin = str(Path(tmp_dir) / "bin" / "herdr")
+            Path(fake_herdr_bin).parent.mkdir(parents=True, exist_ok=True)
+            Path(fake_herdr_bin).touch()
 
-        # 3. 验证 README.md 和 docs/03-troubleshooting.md 严格遵循本机直接 herdr、仅 Windows PowerShell 可使用 wsl.exe 规范
+            # 2.1 模拟 ~/.local/bin/herdr (expanduser) 存在原生路径
+            with patch("sys.platform", "linux"):
+                with patch("os.path.expanduser", return_value=fake_herdr_bin):
+                    with patch("os.path.exists", side_effect=lambda p: str(p) == fake_herdr_bin):
+                        cmd = resolve_herdr_cmd()
+                        self.assertEqual(cmd, [fake_herdr_bin])
+                        self.assertFalse(any("wsl" in part for part in cmd))
+
+            # 2.2 模拟 PATH 中命中原生 herdr (shutil.which)
+            with patch("sys.platform", "linux"):
+                with patch("os.path.expanduser", return_value="/nonexistent/herdr"):
+                    with patch("shutil.which", return_value=fake_herdr_bin):
+                        with patch("os.path.exists", side_effect=lambda p: str(p) == fake_herdr_bin):
+                            cmd = resolve_herdr_cmd()
+                            self.assertEqual(cmd, [fake_herdr_bin])
+                            self.assertFalse(any("wsl" in part for part in cmd))
+
+        # 3. 验证 README.md 和 docs/03-troubleshooting.md 严格遵循本机直接 herdr、仅 Windows PowerShell 可使用 wsl.exe 及无 WSL 降级规范
         readme_content = (TOOLKIT_ROOT / "README.md").read_text(encoding="utf-8")
         trouble_content = (TOOLKIT_ROOT / "docs" / "03-troubleshooting.md").read_text(encoding="utf-8")
         self.assertIn("严禁误调用 wsl -e", readme_content)
         self.assertIn("严禁误调用 `wsl -e`", trouble_content)
         self.assertIn("仅当主控在 Windows PowerShell 时", readme_content)
         self.assertIn("仅 Windows PowerShell 下使用 `wsl.exe`", trouble_content)
+        self.assertIn("绝不作为任务失败", readme_content)
+        self.assertIn("绝不把单端探针失败当任务失败", trouble_content)
+        self.assertIn("优雅降级", readme_content)
+        self.assertIn("平滑降级", trouble_content)
+
+    def test_resolve_herdr_cmd_windows_without_wsl(self):
+        """Ensure resolve_herdr_cmd returns native Windows command on win32 without wsl."""
+        sys.path.insert(0, str(TOOLKIT_ROOT))
+        from unittest.mock import patch
+        from core.herdr_watch import resolve_herdr_cmd
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            win_herdr_exe = str(Path(tmp_dir) / "herdr.exe")
+            Path(win_herdr_exe).touch()
+
+            # 1. 命中 Windows 原生 herdr.exe
+            with patch("sys.platform", "win32"):
+                with patch("shutil.which", side_effect=lambda name: win_herdr_exe if name == "herdr.exe" else None):
+                    cmd = resolve_herdr_cmd()
+                    self.assertEqual(cmd, [win_herdr_exe])
+                    self.assertFalse(any("wsl" in part for part in cmd))
+
+            # 2. 命中 Windows 原生 herdr (无 .exe 后缀命令)
+            with patch("sys.platform", "win32"):
+                with patch("shutil.which", side_effect=lambda name: win_herdr_exe if name == "herdr" else None):
+                    cmd = resolve_herdr_cmd()
+                    self.assertEqual(cmd, [win_herdr_exe])
+                    self.assertFalse(any("wsl" in part for part in cmd))
+
+            # 3. PATH 未命中时回退到默认原生命令 ["herdr"]
+            with patch("sys.platform", "win32"):
+                with patch("shutil.which", return_value=None):
+                    cmd = resolve_herdr_cmd()
+                    self.assertEqual(cmd, ["herdr"])
+                    self.assertFalse(any("wsl" in part for part in cmd))
 
     def test_is_pane_id_format(self):
         """Test is_pane_id_format detection."""

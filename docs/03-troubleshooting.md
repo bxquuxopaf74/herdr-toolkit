@@ -85,15 +85,16 @@ Herdr 看门狗 `herdr_watch.py` 内部实现了针对各主流模型（Claude�
      ```powershell
      # Windows 探针
      herdr workspace list
-     # WSL 探针
+     # WSL 探针（若 WSL 未安装/报错则平滑忽略，绝不把单端探针失败当任务失败，降级为纯 Windows 原生模式）
      wsl.exe -e bash -ic 'herdr workspace list'
      ```
+   - **容错探针与平滑降级原则**：单端探针失败（如 WSL 未安装、未运行或命令找不到）绝不代表任务失败，直接平滑降级使用另一可用端（Windows 原生）。
 2. **锁定前台活跃实例**：
-   观察返回结果中 `focused: true` 以及 `label` 与当前项目相匹配的工作区。
+   观察返回结果中 `focused: true` 以及 `label` 与当前项目相匹配的工作区；若 WSL 不可用，直接使用 Windows 原生实例。
 3. **切换至对应执行通道**：
    - 若主控在 Linux / WSL 本机 shell：直接执行 `herdr ...`；
-   - 若主控在 Windows PowerShell 且用户的界面在 WSL：后续所有命令前置 `wsl.exe -e bash -ic "herdr ..."`；
-   - 若主控在 Windows PowerShell 且用户的界面在 Windows：直接走原生 PowerShell `herdr ...`。
+   - 若主控在 Windows PowerShell 且用户的界面在 WSL（且 WSL 可用）：后续所有命令前置 `wsl.exe -e bash -ic "herdr ..."`；
+   - 若主控在 Windows PowerShell 且用户的界面在 Windows（或 WSL 未安装/不可用）：直接走原生 PowerShell `herdr ...`。
 4. **优先使用显式标签页（`tab create --label`）**：
    对于竞技、测试或需要用户检查的任务，严禁仅做隐形分屏，必须创建带 `--label` 的独立 Tab，确保用户终端顶部即时渲染出清晰的标签卡。
 

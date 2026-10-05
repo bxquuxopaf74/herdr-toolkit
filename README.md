@@ -89,10 +89,11 @@ chmod +x *.sh
 # 场景 A：若主控在 Linux/WSL 本机 shell，直接执行 herdr（严禁误调用 wsl -e）：
 herdr workspace list
 
-# 场景 B：仅当主控在 Windows PowerShell 时，通过双端探针锁定前台：
+# 场景 B：仅当主控在 Windows PowerShell 时，通过双端探针锁定前台（支持无 WSL 优雅降级）：
 herdr workspace list
+# 若安装并启用了 WSL 则探针 WSL；若 WSL 未安装/不可用或报错，绝不作为任务失败，平滑降级仅使用 Windows 原生 herdr
 wsl.exe -e bash -ic 'herdr workspace list'
-# 锁定为 WSL 时后续命令前置 wsl.exe -e bash -ic "..."；锁定为 Windows 时走原生
+# 锁定为 WSL 时后续命令前置 wsl.exe -e bash -ic "..."；若锁定为 Windows 或 WSL 未安装/不可用则走原生 herdr
 ```
 
 ### 1. 显式开窗或拆分窗格
