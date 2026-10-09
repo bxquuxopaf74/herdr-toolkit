@@ -131,6 +131,14 @@ herdr-watch --coordinator "main" --worker "<worker_name>" --worktree "$PWD" --da
 
 ---
 
+## 主控失效接替（herdr-failover）
+
+新增独立后台守护：有未完成任务时，检测主控额度耗尽或持续 429/503 通道阻断，按可升级的候选配置选择备用主控。默认顺序为 Codex `gpt-6.1-sol/high` → CodeBuddy `deepseek-v4-pro/high` → Pi `claude-opus-4-6-thinking/high` → Agy `gemini-3.8-flash/high`；排除原主控 CLI，避免自接替。
+
+默认仅诊断（dry-run），**安装 Skill 不会自动启动监听**。实际接管需显式 `--execute`、登记未完成任务并绑定原主控模型/provider/推理档位。恢复后须完成唯一交接 ACK 和监听转回才通知原主控。
+
+完整说明见 [使用手册](docs/herdr-failover-manual.md)。cc-switch 云同步包包含独立运行脚本、配置模板和手册；其他 Windows 主机仍需安装 Python、Herdr 与对应 CLI，并配置自身凭据。当前验收为 mock 集成与可重定位测试，未声称真实跨 Windows 主机自动接管已实测。
+
 ## 🗑️ 卸载
 
 ### Windows 卸载

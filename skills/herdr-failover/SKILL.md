@@ -1,17 +1,39 @@
 ---
 name: herdr-failover
-description: "主控 Coordinator 额度耗尽时自动拉起备用 CLI 接替主控角色，并在原主控恢复后自动交还。Use when the user says '主控失效', '额度耗尽接替', 'failover', '备用主控', 'coordinator quota exhausted', or when the coordinator CLI hits 429/503 and stops working."
+description: "主控 Coordinator 额度耗尽时自动拉起候选备用 CLI 接替主控角色，并在原主控恢复后自动交还。Use when the user says '主控失效', '额度耗尽接替', 'failover', '备用主控', 'coordinator quota exhausted', or when the coordinator CLI hits quota-exhausted and stops working."
 ---
 
-# Herdr Failover — 主控失效自动接替与交还
+# Herdr Failover — 主控失效自动接替与交还（安全加固版）
 
 ## 核心纪律（必须遵守）
 
-当你作为主控（Coordinator）因额度耗尽（429/503/quota exhausted）无法继续工作，或在多 Agent 协作中检测到主控终端已因额度耗尽而停止时，**严禁让整个协作体系陷入停摆**。正确做法是启动 `herdr-failover` 后台守护进程，让它在主控失效时自动拉起备用 CLI 接替主控角色，并在原主控额度恢复后自动完成交还。
+1. **默认不实际接管（dry-run）**：`herdr-failover start` 默认仅诊断，不真正拉起候选 CLI。只有显式 `--execute` 才启用实际接管。
+2. **仅额度耗尽才切换**：只有「额度耗尽（quota exhausted）」才立即触发；429 短限流、503 临时故障仅在「持续故障确证通道阻断」（新事件 + 持续 `--service-fault-window` 秒 + `--service-fault-probes` 次失败探针 + 有已登记任务）时才触发，单次 503 短波动不触发。
+3. **仅已登记任务才切换**：存在已登记未完成任务/待处理消息才切换；历史错误（首次基线 + 事件指纹去重）不重复触发。
+4. **候选 CLI 可配置（版本化 schema）**，默认顺序（model ID 与 high 档位经本机 CLI 帮助确认）：
+   - `codex` — `gpt-6.1-sol`（reasoning=high，`-c model_reasoning_effort="high"`）
+   - `cby` — `deepseek-v4-pro`（`--effort high`）
+   - `pi` — `claude-opus-4-6-thinking`（provider 跨主机可配置，`--thinking high`）
+   - `agy` — `gemini-3.8-flash`（`--effort high`）
+   - 未知 cli/model/档位一律 blocked，不静默降级；探活与启动使用同一 model/档位参数。
+   - 候选选择排除原主控自身（防自己接替自己），失败后顺序降级。
+5. **交还闭环**：原主控额度恢复（连续 2 次 nonce 探活成功）后，必须等候选主控「停止派发 + 写唯一 epoch 交接文件 ACK」且 pane 真实 idle 才向原主控发送恢复通知（校验送达成功）；超时绝不唤醒原主控。
+6. **零 Token 守护**：注入 Prompt 走 `herdr pane send-text` + `send-keys enter`。
 
-- **备用 CLI 优先级固定**：`cby`（Deepseek-V4-Pro）→ `pi`（Claude Opus 4.6 Thinking）→ `agy`（Gemini 3.8 Flash）。此优先级不可配置。
-- **交还闭环**：原主控额度恢复后（连续 2 次探活成功），failover 会通知备用 CLI 整理进度，并通过 `herdr agent prompt` 向原主控发送交接摘要。
-- **零 Token 守护**：failover 通过 `herdr pane send-text` + `herdr pane send-keys enter` 注入 Prompt（兼容不被 `herdr agent` 识别的 cby/pi），全程无需主控反复轮询消耗 Token。
+---
+
+## 候选配置（版本化 schema）
+
+候选含稳定字段：`id` / `cli` / `model` / `provider` / `reasoning` / `enabled` / `order`。
+
+- 默认模板：`skills/herdr-failover/scripts/failover_config.template.json`（随 Skill 分发）。
+- 本机用户配置：`~/.ai-cli/failover_config.json`（与模板分离，可编辑快速升级；不写凭据）。
+- 查看/校验：
+  ```bash
+  herdr-failover config show      # 查看生效候选 + 映射结果（OK/BLOCKED）
+  herdr-failover config validate  # 校验本机用户配置
+  ```
+- 配置在 monitoring 安全点重载并记录版本；运行中的候选绑定快照不被改动，交还中不热切换。
 
 ---
 
@@ -23,91 +45,83 @@ MONITORING → COORDINATOR_DOWN → FAILOVER_ACTIVE → RECOVERY_DETECTED → HA
 
 | 状态 | 含义 | 关键动作 |
 | --- | --- | --- |
-| MONITORING | 定时（默认 45s）读取主控终端输出 | 用 `detect_rate_limit_or_quota()` 检测 429/503/quota exhausted |
-| COORDINATOR_DOWN | 二次确认（等 30s 再检测一次） | 收集 worker 列表、主控最近输出、.done/.blocked 标志 |
-| FAILOVER_ACTIVE | 按优先级拉起备用 CLI | 新 Tab 创建、注入交接 Prompt |
-| RECOVERY_DETECTED | 定时（默认 300s）probe 原主控 API | 连续 2 次成功（间隔 30s）才确认恢复 |
-| HANDBACK | 通知备用 CLI 交还 | 等待备用 CLI idle，向原主控发送恢复通知 |
-| EXIT | 交还完成 | 守护退出 |
+| MONITORING | 定时（默认 45s）读取主控终端输出 | 分类 429/503/额度耗尽；首次基线去历史错误；安全点重载配置 |
+| COORDINATOR_DOWN | 二次确认（等 30s） | 收集 worker、脱敏切片、未完成任务 |
+| FAILOVER_ACTIVE | 按配置顺序选择候选 | 排除原主控自身 + 顺序降级；新 Tab 绑定原 workspace/cwd；未就绪/注入失败不算接管 |
+| RECOVERY_DETECTED | 定时（默认 300s）nonce 探活原主控 | 连续 2 次成功（间隔 30s）才确认恢复 |
+| HANDBACK | 通知候选停止派发 + 写唯一 epoch 交接文件 | 严格校验 ACK + pane 真实 idle；超时不唤醒原主控 |
+| EXIT | 交还完成（ACK + 送达 + watch 转回） | 守护退出 |
 
 ---
 
 ## 标准操作流程（SOP）
 
 ### 第 0 步：防重入检查
-
-failover 采用全局互斥锁（`~/.ai-cli/state/herdr_failover.lock`），同一时刻只允许存在一个实例。启动前先检查：
-
 ```bash
 herdr-failover ps
 ```
 
-若已存在正在运行的实例，使用 `herdr-failover stop <coordinator_pane_id>` 停止旧实例，或用 `--force` 强制覆盖。
-
-### 第 1 步：启动 failover 守护
-
-指定被监控的主控 `pane_id`（**必须唯一，严禁通用 CLI 名称**）：
-
-WSL / Linux：
+### 第 1 步：登记未完成任务（仅登记后才切换）
 ```bash
-herdr-failover start --coordinator "$HERDR_PANE_ID" --daemon
+herdr-failover register-task --group "<group>" "<task_id>" --worker "<worker>" --description "<描述>"
+# 完成/取消后注销
+herdr-failover deregister-task --group "<group>" "<task_id>"
 ```
 
-Windows PowerShell：
-```powershell
-herdr-failover start --coordinator "$env:HERDR_PANE_ID" --daemon
-```
+> 完整安装 / cc-switch 跨机 / 候选配置升级 / 持续故障策略 / 手动交接恢复，见 `references/manual.md`。
 
-可选参数：
-- `--group <name>`：分组（默认自动推断，用于日志与状态隔离）
-- `--check-interval 45`：检测间隔秒数（默认 45 秒）
-- `--probe-interval 300`：额度恢复探活间隔秒数（默认 300 秒 = 5 分钟）
-
-### 第 2 步：查看状态与日志
-
+### 第 2 步：先 dry-run 诊断（安全默认）
 ```bash
-herdr-failover ps            # 查看状态看板
-herdr-failover ps --json     # JSON 格式输出
-herdr-failover logs -f       # 实时跟踪日志
-herdr-failover stop          # 停止（可带 coordinator_pane_id 过滤）
+herdr-failover start --coordinator "$HERDR_PANE_ID" --group "<group>" --daemon
 ```
 
-### 第 3 步：主控静默等待
+### 第 3 步：确认无误后启用实际接管
+```bash
+# 显式注册原主控 provider/model（用于额度恢复探活，不注册则恢复探活 fail closed）
+herdr-failover start --coordinator "$HERDR_PANE_ID" --group "<group>" \
+  --coordinator-cli-type codex --coordinator-model gpt-6.1-sol \
+  --execute --daemon
+```
 
-启动 failover 后，主控即可安全休眠（0 Token 消耗）。当主控失效时，failover 会自动拉起备用 CLI 接替；主控恢复后自动交还。
+### 第 4 步：查看状态与日志
+```bash
+herdr-failover ps / manifest / logs -f / stop [pane_id] / config show
+```
 
 ---
 
-## 如何手动触发 failover
+## 跨 Windows 主机使用（cc-switch 云同步）
 
-若需要在未检测到额度耗尽时手动触发接替（例如主控需临时下线），直接停止原主控使其终端出现 429/503 错误，或强制停止主控 CLI 进程。failover 守护会在下一个检测周期（默认 45s）内发现主控失效，并完成二次确认与自动接替。
+运行时与 `herdr_watch` 依赖 + 配置模板随 Skill 打包在 `skills/herdr-failover/scripts/` 下，**不依赖**本机仓库 `core/`、固定 `C:\Users\20636`、`/home/ubuntu`、Y 盘或本机 PATH 包装器。
+
+Windows 通过本机 `python` / `py` 启动：
+```powershell
+cd <cc-switch-skills>\herdr-failover\scripts
+.\herdr-failover.cmd --help
+.\herdr-failover.cmd config show
+.\herdr-failover.cmd start --coordinator <pane_id> --group <group> --execute
+```
+
+**先决条件**（cc-switch 仅负责 Skill 分发，不保证安装以下依赖）：
+- Python 3.9+、Herdr CLI 可连通、候选 CLI 已安装且凭据有效。
+- 远端主机缺依赖时启动器安全提示并退出，绝不声称可直接运行。
+
+单源一致性：改运行时只改 `core/`，运行 `python3 scripts/package_failover.py` 生成/校验 skills 副本；同步包不含私钥/token/session 原文或本机 state/log。
 
 ---
 
 ## 配合 herdr-watch 使用示例
-
-`herdr-failover` 与 `herdr-watch` 互补：`herdr-watch` 负责监听 Worker 完成并唤醒主控，`herdr-failover` 负责主控失效时接替主控角色。
-
-典型的多 Agent 协作场景：
-
 ```bash
-# 1. 主控启动时，同时挂一个 failover 守护监控自身
-herdr-failover start --coordinator "$HERDR_PANE_ID" --daemon
-
-# 2. 主控委派任务给 Worker，并挂 watch 监听 Worker 完成
+herdr-failover register-task --group "$GROUP" "task-1" --worker "agy1"
+herdr-failover start --coordinator "$HERDR_PANE_ID" --group "$GROUP" --execute --daemon
 herdr-watch --coordinator "$HERDR_PANE_ID" --worker "agy1" --mode status --daemon
 ```
-
-若主控在任务中途额度耗尽：
-1. `herdr-failover` 检测到主控失效（429/503/quota），二次确认后拉起备用 CLI（cby/pi/agy）；
-2. 备用 CLI 接收交接 Prompt（含 worker 列表、主控最后状态、待办事项），接替主控继续分配任务；
-3. 原主控额度恢复后，failover 通知备用 CLI 通过 `herdr agent prompt` 向原主控发送进度摘要，完成交还。
 
 ---
 
 ## 故障排查与自愈
 
-1. **备用 CLI 全部不可用**：failover 会在每个 probe 周期重试选择备用 CLI，直到任一 CLI 探活通过。检查 `cby -p "1"`、`pi -p --no-tools "1"`、`agy -p "1" --dangerously-skip-permissions` 能否正常返回。
-2. **交接 Prompt 未生效**：failover 使用 `herdr pane send-text` + `send-keys enter` 注入（而非 `agent prompt`），请确认新 Tab 的 pane_id 正确且 CLI 已进入交互就绪状态。
-3. **交还失败**：若备用 CLI 迟迟未变 idle，failover 最多等待 300s 后仍会向原主控发送恢复通知，保证交还闭环不中断。
-4. **原主控额度恢复误判**：恢复探活要求连续 2 次成功（间隔 30s）才确认，避免单次网络抖动导致误交还。
+1. **候选全部不可用/blocked**：`config show` 查看映射结果；确认 CLI 已安装且 model/档位在真实支持范围内。
+2. **未触发切换**：确认已 `register-task`、事件为额度耗尽（非 429/503）、非历史重复错误。
+3. **交还超时**：候选未 ACK 时不唤醒原主控（防双主控），查 `herdr-failover ps` 的 `handback_failed` 与日志。
+4. **注入失败/未就绪**：不算接管，自动回退监控。

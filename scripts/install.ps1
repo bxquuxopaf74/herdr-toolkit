@@ -30,8 +30,27 @@ $CcSwitchSkills = Join-Path $env:USERPROFILE ".cc-switch\skills"
 Write-Host "-> Deploying core engines and launchers to ~/.ai-cli/..." -ForegroundColor Yellow
 Copy-Item (Join-Path $ToolkitRoot "core\herdr_watch.py") (Join-Path $AiCliTools "herdr_watch.py") -Force
 Copy-Item (Join-Path $ToolkitRoot "core\herdr_sync_names.py") (Join-Path $AiCliTools "herdr_sync_names.py") -Force
+Copy-Item (Join-Path $ToolkitRoot "core\herdr_failover.py") (Join-Path $AiCliTools "herdr_failover.py") -Force
+Copy-Item (Join-Path $ToolkitRoot "core\failover_config.template.json") (Join-Path $AiCliTools "failover_config.template.json") -Force
 Copy-Item (Join-Path $ToolkitRoot "bin\herdr-watch.cmd") (Join-Path $AiCliBin "herdr-watch.cmd") -Force
 Copy-Item (Join-Path $ToolkitRoot "bin\herdr-sync-names.cmd") (Join-Path $AiCliBin "herdr-sync-names.cmd") -Force
+Copy-Item (Join-Path $ToolkitRoot "bin\herdr-failover.cmd") (Join-Path $AiCliBin "herdr-failover.cmd") -Force
+
+# 2.5 生成可重定位运行时副本到 Skill（单源一致性，供 cc-switch 云同步）
+$PackageScript = Join-Path $ToolkitRoot "scripts\package_failover.py"
+if (Test-Path $PackageScript) {
+    Write-Host "-> Packaging relocatable failover runtime into skill..." -ForegroundColor Yellow
+    $PythonCmd = $null
+    foreach ($c in @("py -3", "python", "python3")) {
+        $first = ($c -split " ")[0]
+        if (Get-Command $first -ErrorAction SilentlyContinue) { $PythonCmd = $c; break }
+    }
+    if ($PythonCmd) {
+        & $PythonCmd.Split(" ") $PackageScript 2>$null | Out-Null
+    } else {
+        Write-Host "   [WARN] 未找到 Python，跳过运行时打包（Skill 副本将使用仓库内已生成副本）" -ForegroundColor DarkYellow
+    }
+}
 
 # 3. 安装 Hooks
 Write-Host "-> Deploying hooks to ~/.claude/hooks/..." -ForegroundColor Yellow
@@ -50,6 +69,12 @@ if (-not (Test-Path $WatchSkillDest)) {
     New-Item -ItemType Directory -Path $WatchSkillDest -Force | Out-Null
 }
 Copy-Item (Join-Path $ToolkitRoot "skills\herdr-watch\*") $WatchSkillDest -Recurse -Force
+
+$FailoverSkillDest = Join-Path $CcSwitchSkills "herdr-failover"
+if (-not (Test-Path $FailoverSkillDest)) {
+    New-Item -ItemType Directory -Path $FailoverSkillDest -Force | Out-Null
+}
+Copy-Item (Join-Path $ToolkitRoot "skills\herdr-failover\*") $FailoverSkillDest -Recurse -Force
 
 # 5. 检查 PATH
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")

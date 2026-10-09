@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
+# Herdr Failover 安装入口（install.sh 部署至 ~/.local/bin/herdr-failover）。
+# 运行时优先使用仓库内 core/ 单源，回退到已安装的 ~/.ai-cli/tools/（不硬编码本机用户名/盘符）。
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -f "$SCRIPT_DIR/../core/herdr_failover.py" ]; then
     exec python3 "$SCRIPT_DIR/../core/herdr_failover.py" "$@"
+elif [ -f "$HOME/.ai-cli/tools/herdr_failover.py" ]; then
+    exec python3 "$HOME/.ai-cli/tools/herdr_failover.py" "$@"
 else
-    exec python3 "/mnt/c/Users/20636/.ai-cli/tools/herdr_failover.py" "$@"
+    echo "[ERROR] herdr-failover: 未找到运行时 herdr_failover.py（core/ 或 ~/.ai-cli/tools/）。" >&2
+    exit 2
 fi

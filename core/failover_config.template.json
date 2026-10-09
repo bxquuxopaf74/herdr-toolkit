@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "candidates": [
+    {
+      "id": "codex",
+      "cli": "codex",
+      "model": "gpt-6.1-sol",
+      "provider": "custom",
+      "reasoning": "high",
+      "enabled": true,
+      "order": 1
+    },
+    {
+      "id": "cby",
+      "cli": "codebuddy",
+      "model": "deepseek-v4-pro",
+      "provider": null,
+      "reasoning": "high",
+      "enabled": true,
+      "order": 2
+    },
+    {
+      "id": "pi",
+      "cli": "pi",
+      "model": "claude-opus-4-6-thinking",
+      "provider": "gemini",
+      "reasoning": "high",
+      "enabled": true,
+      "order": 3
+    },
+    {
+      "id": "agy",
+      "cli": "agy",
+      "model": "gemini-3.8-flash",
+      "provider": "gemini",
+      "reasoning": "high",
+      "enabled": true,
+      "order": 4
+    }
+  ]
+}

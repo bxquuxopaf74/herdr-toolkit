@@ -14,13 +14,22 @@ mkdir -p "$HOME/.ai-cli/bin" "$HOME/.ai-cli/tools" "$HOME/.claude/hooks" "$HOME/
 echo "-> Deploying core engines to ~/.ai-cli/tools/..."
 cp -f "$TOOLKIT_ROOT/core/herdr_watch.py" "$HOME/.ai-cli/tools/herdr_watch.py"
 cp -f "$TOOLKIT_ROOT/core/herdr_sync_names.py" "$HOME/.ai-cli/tools/herdr_sync_names.py"
+cp -f "$TOOLKIT_ROOT/core/herdr_failover.py" "$HOME/.ai-cli/tools/herdr_failover.py"
+cp -f "$TOOLKIT_ROOT/core/failover_config.template.json" "$HOME/.ai-cli/tools/failover_config.template.json"
 chmod +x "$HOME/.ai-cli/tools/"*.py
+
+# 2.5 生成可重定位运行时副本到 Skill（单源一致性，供 cc-switch 云同步）
+if [ -f "$TOOLKIT_ROOT/scripts/package_failover.py" ]; then
+    echo "-> Packaging relocatable failover runtime into skill..."
+    python3 "$TOOLKIT_ROOT/scripts/package_failover.py"
+fi
 
 # 3. 安装命令行入口脚本
 echo "-> Installing CLI binaries to ~/.local/bin/..."
 cp -f "$TOOLKIT_ROOT/bin/herdr-watch" "$HOME/.local/bin/herdr-watch"
 cp -f "$TOOLKIT_ROOT/bin/herdr-sync-names" "$HOME/.local/bin/herdr-sync-names"
-chmod +x "$HOME/.local/bin/herdr-watch" "$HOME/.local/bin/herdr-sync-names"
+cp -f "$TOOLKIT_ROOT/bin/herdr-failover" "$HOME/.local/bin/herdr-failover"
+chmod +x "$HOME/.local/bin/herdr-watch" "$HOME/.local/bin/herdr-sync-names" "$HOME/.local/bin/herdr-failover"
 
 # 4. 安装/更新 WSL 智能授权包装脚本到 /usr/local/bin (需 sudo)
 if [ -d "$TOOLKIT_ROOT/wrappers" ]; then
@@ -47,6 +56,11 @@ fi
 if [ -d "$TOOLKIT_ROOT/skills/herdr-watch" ]; then
     ln -sfn "$TOOLKIT_ROOT/skills/herdr-watch" "$HOME/.codex/skills/herdr-watch"
     ln -sfn "$TOOLKIT_ROOT/skills/herdr-watch" "$HOME/.claude/skills/herdr-watch"
+fi
+if [ -d "$TOOLKIT_ROOT/skills/herdr-failover" ]; then
+    mkdir -p "$HOME/.cc-switch/skills/herdr-failover"
+    cp -a "$TOOLKIT_ROOT/skills/herdr-failover/." "$HOME/.cc-switch/skills/herdr-failover/"
+    echo "   Register and distribute herdr-failover with cc-switch skills import-from-apps / skills sync."
 fi
 
 echo "==> Herdr Toolkit WSL/Linux installation completed successfully!"
