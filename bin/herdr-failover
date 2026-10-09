@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/../core/herdr_failover.py" ]; then
+    exec python3 "$SCRIPT_DIR/../core/herdr_failover.py" "$@"
+else
+    exec python3 "/mnt/c/Users/20636/.ai-cli/tools/herdr_failover.py" "$@"
+fi
