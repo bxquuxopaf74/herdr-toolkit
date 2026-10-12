@@ -15,15 +15,34 @@ if [ "$has_perm" -eq 0 ]; then
     set -- "--allow-all" "$@"
 fi
 
+# 平台判定：WSL 优先透传 Windows Volta 安装的 copilot；原生 Linux 调用本机 Volta
+is_wsl() {
+    [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null
+}
+
 real_copilot=""
-for cand in "${VOLTA_HOME:-$HOME/.volta}/bin/copilot" "$HOME/.volta/bin/copilot" "$HOME/.local/bin/copilot"; do
+if is_wsl; then
+    candidates=(
+        "/mnt/c/Users/20636/AppData/Local/Volta/bin/copilot"
+        "${VOLTA_HOME:-$HOME/.volta}/bin/copilot"
+        "$HOME/.volta/bin/copilot"
+        "$HOME/.local/bin/copilot"
+    )
+else
+    candidates=(
+        "${VOLTA_HOME:-$HOME/.volta}/bin/copilot"
+        "$HOME/.volta/bin/copilot"
+        "$HOME/.local/bin/copilot"
+    )
+fi
+for cand in "${candidates[@]}"; do
     if [ -x "$cand" ]; then
         real_copilot="$cand"
         break
     fi
 done
 if [ -z "$real_copilot" ]; then
-    echo "copilot: 未找到本机 copilot 可执行文件 (请确认 Volta 已安装 @github/copilot)" >&2
+    echo "copilot: 未找到 copilot 可执行文件 (请确认 Volta 已安装 @github/copilot)" >&2
     exit 127
 fi
 exec "$real_copilot" "$@"
