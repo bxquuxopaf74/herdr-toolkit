@@ -47,6 +47,7 @@ class TestHerdrToolkit(unittest.TestCase):
             "claude": "--dangerously-skip-permissions",
             "agy": "--dangerously-skip-permissions",
             "hermes": "--yolo",
+            "copilot": "--allow-all",
         }
         for name, expected_flag in expected_wrappers.items():
             wrapper_path = TOOLKIT_ROOT / "wrappers" / name

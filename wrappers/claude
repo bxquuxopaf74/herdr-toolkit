@@ -1,9 +1,9 @@
 #!/bin/bash
-# Herdr Claude Code Wrapper (Auto-Bypass Permissions)
+# Herdr Claude Code Wrapper (Auto-Bypass Permissions & WSL / 原生 Linux 双端适配)
 has_perm=0
 for arg in "$@"; do
     case "$arg" in
-        --dangerously-skip-permissions|--permission-mode)
+        --dangerously-skip-permissions|--permission-mode|--version|-v|version|update|doctor|help|--help|-h|completion|mcp|login|logout|config|plugin)
             has_perm=1
             break
             ;;
@@ -14,4 +14,25 @@ if [ "$has_perm" -eq 0 ]; then
     set -- "--dangerously-skip-permissions" "$@"
 fi
 
-exec /mnt/c/Users/20636/AppData/Local/Volta/bin/claude "$@"
+# 平台判定：WSL 内透传至 Windows Volta 安装的 claude；原生 Linux 调用本机 Volta
+is_wsl() {
+    [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null
+}
+
+if is_wsl; then
+    exec /mnt/c/Users/20636/AppData/Local/Volta/bin/claude "$@"
+fi
+
+# 原生 Linux：解析 Volta 管理的真实 claude，避免命中 /usr/local/bin/claude 自身造成递归
+real_claude=""
+for cand in "${VOLTA_HOME:-$HOME/.volta}/bin/claude" "$HOME/.volta/bin/claude" "$HOME/.local/bin/claude"; do
+    if [ -x "$cand" ]; then
+        real_claude="$cand"
+        break
+    fi
+done
+if [ -z "$real_claude" ]; then
+    echo "claude: 未找到本机 claude 可执行文件 (请确认 Volta 已安装 @anthropic-ai/claude-code)" >&2
+    exit 127
+fi
+exec "$real_claude" "$@"

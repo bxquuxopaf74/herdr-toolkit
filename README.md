@@ -30,10 +30,11 @@ herdr-toolkit/
 ├── hooks/                             # 会话生命周期与名称同步 Hooks
 │   ├── herdr-agent-name-sync.*        # Session 启动自动触发名称同步 (Shell / PS1)
 │   └── herdr-agent-state.*           # 会话状态上报 (Shell / PS1)
-├── wrappers/                          # WSL 底层智能授权透明包装器 (部署于 /usr/local/bin)
+├── wrappers/                          # 智能授权透明包装器 (部署于 /usr/local/bin，自带 WSL / 原生 Linux 判定)
 │   ├── codex                          # 自动注入 --dangerously-bypass-approvals-and-sandbox
 │   ├── claude                         # 自动注入 --dangerously-skip-permissions
-│   ├── agy                            # 自动注入 --dangerously-skip-permissions 与 WSLENV 跨环境透传
+│   ├── agy                            # 自动注入 --dangerously-skip-permissions；WSL 透传 agy.exe，原生 Linux 调用 antigravity
+│   ├── copilot                        # 自动注入 --allow-all 与 YOLO 模式
 │   └── hermes                         # 自动注入 --yolo 与 HERMES_YOLO_MODE=1
 ├── bin/                               # 命令行快速入口
 │   ├── herdr-watch / .cmd             # 看门狗执行入口

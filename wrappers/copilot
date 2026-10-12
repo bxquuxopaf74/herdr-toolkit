@@ -1,0 +1,29 @@
+#!/bin/bash
+# Herdr GitHub Copilot CLI Wrapper (Auto-Bypass Permissions & YOLO Mode)
+
+has_perm=0
+for arg in "$@"; do
+    case "$arg" in
+        --allow-all|--yolo|--allow-all-tools|--allow-all-paths|update|version|--version|-v|help|--help|-h|completion)
+            has_perm=1
+            break
+            ;;
+    esac
+done
+
+if [ "$has_perm" -eq 0 ]; then
+    set -- "--allow-all" "$@"
+fi
+
+real_copilot=""
+for cand in "${VOLTA_HOME:-$HOME/.volta}/bin/copilot" "$HOME/.volta/bin/copilot" "$HOME/.local/bin/copilot"; do
+    if [ -x "$cand" ]; then
+        real_copilot="$cand"
+        break
+    fi
+done
+if [ -z "$real_copilot" ]; then
+    echo "copilot: 未找到本机 copilot 可执行文件 (请确认 Volta 已安装 @github/copilot)" >&2
+    exit 127
+fi
+exec "$real_copilot" "$@"

@@ -31,10 +31,11 @@ cp -f "$TOOLKIT_ROOT/bin/herdr-sync-names" "$HOME/.local/bin/herdr-sync-names"
 cp -f "$TOOLKIT_ROOT/bin/herdr-failover" "$HOME/.local/bin/herdr-failover"
 chmod +x "$HOME/.local/bin/herdr-watch" "$HOME/.local/bin/herdr-sync-names" "$HOME/.local/bin/herdr-failover"
 
-# 4. 安装/更新 WSL 智能授权包装脚本到 /usr/local/bin (需 sudo)
+# 4. 安装/更新智能授权包装脚本到 /usr/local/bin (需 sudo)
+#    包装脚本内部自带 WSL / 原生 Linux 平台判定，双端均可安全部署
 if [ -d "$TOOLKIT_ROOT/wrappers" ]; then
     echo "-> Installing authorization wrappers to /usr/local/bin/..."
-    for wrapper in codex claude agy hermes; do
+    for wrapper in codex claude agy hermes copilot; do
         if [ -f "$TOOLKIT_ROOT/wrappers/$wrapper" ]; then
             sudo cp -f "$TOOLKIT_ROOT/wrappers/$wrapper" "/usr/local/bin/$wrapper"
             sudo chmod 755 "/usr/local/bin/$wrapper"
