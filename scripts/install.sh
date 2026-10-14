@@ -50,18 +50,22 @@ chmod +x "$HOME/.claude/hooks/"*.sh 2>/dev/null || true
 
 # 6. 链接 Skills
 echo "-> Linking skills into Codex and Claude environments..."
-if [ -d "$TOOLKIT_ROOT/skills/herdr-agent-runner" ]; then
-    ln -sfn "$TOOLKIT_ROOT/skills/herdr-agent-runner" "$HOME/.codex/skills/herdr-agent-runner"
-    ln -sfn "$TOOLKIT_ROOT/skills/herdr-agent-runner" "$HOME/.claude/skills/herdr-agent-runner"
-fi
-if [ -d "$TOOLKIT_ROOT/skills/herdr-watch" ]; then
-    ln -sfn "$TOOLKIT_ROOT/skills/herdr-watch" "$HOME/.codex/skills/herdr-watch"
-    ln -sfn "$TOOLKIT_ROOT/skills/herdr-watch" "$HOME/.claude/skills/herdr-watch"
-fi
-if [ -d "$TOOLKIT_ROOT/skills/herdr-failover" ]; then
-    mkdir -p "$HOME/.cc-switch/skills/herdr-failover"
-    cp -a "$TOOLKIT_ROOT/skills/herdr-failover/." "$HOME/.cc-switch/skills/herdr-failover/"
-    echo "   Register and distribute herdr-failover with cc-switch skills import-from-apps / skills sync."
-fi
+# 6.1 软链到 Codex / Claude（单源直读仓库，天然避免副本漂移）
+for skill in herdr-agent-runner herdr-watch herdr-failover; do
+    [ -d "$TOOLKIT_ROOT/skills/$skill" ] || continue
+    ln -sfn "$TOOLKIT_ROOT/skills/$skill" "$HOME/.codex/skills/$skill"
+    ln -sfn "$TOOLKIT_ROOT/skills/$skill" "$HOME/.claude/skills/$skill"
+done
+
+# 6.2 复制副本到 cc-switch（供云同步分发；派生自单源，请勿手改）
+#     统一刷新全部 herdr 技能，并清理运行时 __pycache__，避免脏文件混入云快照。
+for skill in herdr-agent-runner herdr-watch herdr-failover; do
+    [ -d "$TOOLKIT_ROOT/skills/$skill" ] || continue
+    dst="$HOME/.cc-switch/skills/$skill"
+    mkdir -p "$dst"
+    cp -a "$TOOLKIT_ROOT/skills/$skill/." "$dst/"
+    find "$dst" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+done
+echo "   Register and distribute herdr skills with cc-switch skills sync."
 
 echo "==> Herdr Toolkit WSL/Linux installation completed successfully!"

@@ -42,9 +42,10 @@ description: "Launch, split panes, and manage AI CLI agents in Herdr with full a
 | **Hermes** | `hmy` | `hermes --yolo` | 轻量工具集成、开源微调模型调用；底层已注入 `HERMES_YOLO_MODE=1` |
 | **Pi** | `piy` | `pi -a` | 极简交互终端、轻量问答任务 |
 | **Grok** | `gky` | `grok --always-approve --permission-mode bypassPermissions` | 实时网络检索与前沿问题交叉校验 |
+| **Copilot** | `cpy` | `copilot --allow-all` | GitHub 官方生态、多模型灵活切换（GPT/Claude）、跨仓库检索 |
 
 > 💡 **底层自动兜底保障**：
-> 系统底层已在 `/usr/local/bin/` 部署了智能包装器（Codex、Claude、Agy、Hermes）。即使不慎敲成了原生命令（如 `codex` 或 `codex resume <id>`），底层也会自动识别并补齐授权入参，确保万无一失。
+> 系统底层已在 `/usr/local/bin/` 部署了智能包装器（Codex、Claude、Agy、Hermes、Copilot）。即使不慎敲成了原生命令（如 `codex`、`copilot` 或 `codex resume <id>`），底层也会自动识别并补齐授权入参，确保万无一失。
 
 ---
 

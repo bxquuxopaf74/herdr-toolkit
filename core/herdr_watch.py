@@ -428,7 +428,7 @@ def resolve_coordinator_target(
             return coord, p.get("pane_id"), None
 
     # 3. 检查是否为通用 CLI 名称（如 codex, claude, agy, gemini, pi, hermes, cby, cxd 等）
-    cli_names = {"codex", "claude", "agy", "gemini", "pi", "hermes", "codebuddy", "cby", "cxd", "cmy", "hmy", "piy", "gky"}
+    cli_names = {"codex", "claude", "agy", "gemini", "pi", "hermes", "codebuddy", "copilot", "cby", "cxd", "cmy", "hmy", "piy", "gky", "cpy"}
     c_lower = coord.lower()
     if c_lower in cli_names:
         matching_panes: list[str] = []
