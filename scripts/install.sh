@@ -51,10 +51,19 @@ chmod +x "$HOME/.claude/hooks/"*.sh 2>/dev/null || true
 # 6. 链接 Skills
 echo "-> Linking skills into Codex and Claude environments..."
 # 6.1 软链到 Codex / Claude（单源直读仓库，天然避免副本漂移）
-for skill in herdr-agent-runner herdr-watch herdr-failover; do
-    [ -d "$TOOLKIT_ROOT/skills/$skill" ] || continue
-    ln -sfn "$TOOLKIT_ROOT/skills/$skill" "$HOME/.codex/skills/$skill"
-    ln -sfn "$TOOLKIT_ROOT/skills/$skill" "$HOME/.claude/skills/$skill"
+#     注意：若 skills 根目录本身是软链（例如被执行过 cc_sync_pull 后
+#     指向 ~/.cc-switch/skills），直接 ln -sfn 会在其内部嵌套出同名自指链，
+#     故此处检测到软链即跳过并告警，交由使用者决定。
+for skills_root in "$HOME/.codex/skills" "$HOME/.claude/skills"; do
+    if [ -L "$skills_root" ]; then
+        echo "   [WARN] $skills_root 是软链 -> $(readlink "$skills_root")，跳过以免嵌套自指链接"
+        continue
+    fi
+    mkdir -p "$skills_root"
+    for skill in herdr-agent-runner herdr-watch herdr-failover; do
+        [ -d "$TOOLKIT_ROOT/skills/$skill" ] || continue
+        ln -sfn "$TOOLKIT_ROOT/skills/$skill" "$skills_root/$skill"
+    done
 done
 
 # 6.2 复制副本到 cc-switch（供云同步分发；派生自单源，请勿手改）
