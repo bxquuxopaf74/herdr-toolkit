@@ -463,6 +463,29 @@ def resolve_coordinator_target(
     return None, None, f"未能定位 Coordinator [{coord}]：未找到匹配的 live agent 或 pane"
 
 
+# 这些错误码表示文本已经被 Herdr 接受并投递，只是没在 CLI 的 5 秒状态窗内观测到
+# working/blocked（agent_prompt_stalled）或等待超时（timeout）。此时回退到 pane 重发
+# 会产生重复消息，必须视为送达成功。
+_DELIVERED_DESPITE_ERROR_CODES = frozenset({"agent_prompt_stalled", "timeout"})
+
+
+def _prompt_error_code(proc: subprocess.CompletedProcess) -> str | None:
+    """从 `herdr agent prompt` 输出中提取结构化错误码；无法解析返回 None。"""
+    if proc.returncode == 0:
+        return None
+    try:
+        out_json = json.loads(proc.stdout)
+        if isinstance(out_json, dict):
+            err = out_json.get("error")
+            if isinstance(err, dict) and err.get("code"):
+                return str(err["code"])
+            if isinstance(err, str) and err:
+                return err
+    except Exception:
+        pass
+    return None
+
+
 def notify_coordinator(
     herdr_cmd: list[str],
     coordinator: str,
@@ -526,26 +549,33 @@ def notify_coordinator(
             if is_prompt_success:
                 logger.info(f"成功唤醒 Coordinator [{prompt_target}]！")
                 return True
-            else:
-                err_msg = proc.stderr.strip() or proc.stdout.strip()
-                logger.warning(
-                    f"Prompt 注入返回非 0 或失败 (code={proc.returncode}, {err_msg})，尝试 Pane 级稳健回退唤醒..."
+
+            err_code = _prompt_error_code(proc)
+            if err_code in _DELIVERED_DESPITE_ERROR_CODES:
+                logger.info(
+                    f"Prompt 已投递至 Coordinator [{prompt_target}]（{err_code}，状态翻转慢），视为送达成功，不再回退重发。"
                 )
-                if pane_id:
-                    try:
-                        r1 = subprocess.run([*herdr_cmd, "pane", "send-text", pane_id, message], capture_output=True, text=True)
-                        time.sleep(0.25)
-                        r2 = subprocess.run([*herdr_cmd, "pane", "send-keys", pane_id, "Enter"], capture_output=True, text=True)
-                        if r1.returncode == 0 and r2.returncode == 0:
-                            logger.info(f"成功通过 Pane 回退机制唤醒 Coordinator [{coordinator}] (Pane: {pane_id})！")
-                            return True
-                        else:
-                            logger.error(f"Pane 级唤醒异常: send-text code={r1.returncode}, send-keys code={r2.returncode}")
-                    except Exception as e:
-                        logger.error(f"Pane 级唤醒异常: {e}")
-                else:
-                    logger.error(f"无法确定 Coordinator [{coordinator}] 的 pane_id，无法执行 Pane 回退唤醒！")
-                return False
+                return True
+
+            err_msg = proc.stderr.strip() or proc.stdout.strip()
+            logger.warning(
+                f"Prompt 注入失败 (code={proc.returncode}, {err_msg})，尝试 Pane 级稳健回退唤醒..."
+            )
+            if pane_id:
+                try:
+                    r1 = subprocess.run([*herdr_cmd, "pane", "send-text", pane_id, message], capture_output=True, text=True)
+                    time.sleep(0.25)
+                    r2 = subprocess.run([*herdr_cmd, "pane", "send-keys", pane_id, "Enter"], capture_output=True, text=True)
+                    if r1.returncode == 0 and r2.returncode == 0:
+                        logger.info(f"成功通过 Pane 回退机制唤醒 Coordinator [{coordinator}] (Pane: {pane_id})！")
+                        return True
+                    else:
+                        logger.error(f"Pane 级唤醒异常: send-text code={r1.returncode}, send-keys code={r2.returncode}")
+                except Exception as e:
+                    logger.error(f"Pane 级唤醒异常: {e}")
+            else:
+                logger.error(f"无法确定 Coordinator [{coordinator}] 的 pane_id，无法执行 Pane 回退唤醒！")
+            return False
 
         logger.debug(f"Coordinator 仍在忙碌状态 ({status})，15秒后重试...")
         time.sleep(15)
@@ -571,22 +601,27 @@ def notify_coordinator(
     if is_oneway_success:
         logger.info(f"单向发送通知成功！")
         return True
-    else:
-        err_msg = proc.stderr.strip() or proc.stdout.strip()
-        logger.warning(f"单向 Prompt 注入失败 (code={proc.returncode}, {err_msg})，尝试 Pane 级回退...")
-        if pane_id:
-            try:
-                r1 = subprocess.run([*herdr_cmd, "pane", "send-text", pane_id, message], capture_output=True, text=True)
-                time.sleep(0.25)
-                r2 = subprocess.run([*herdr_cmd, "pane", "send-keys", pane_id, "Enter"], capture_output=True, text=True)
-                if r1.returncode == 0 and r2.returncode == 0:
-                    logger.info(f"单向 Pane 回退发送成功 (Pane: {pane_id})！")
-                    return True
-                else:
-                    logger.error(f"单向 Pane 回退发送失败: send-text code={r1.returncode}, send-keys code={r2.returncode}")
-            except Exception as e:
-                logger.error(f"单向 Pane 发送异常: {e}")
-        return False
+
+    err_code = _prompt_error_code(proc)
+    if err_code in _DELIVERED_DESPITE_ERROR_CODES:
+        logger.info(f"单向 Prompt 已投递至 Coordinator [{prompt_target}]（{err_code}），视为送达成功，不再回退重发。")
+        return True
+
+    err_msg = proc.stderr.strip() or proc.stdout.strip()
+    logger.warning(f"单向 Prompt 注入失败 (code={proc.returncode}, {err_msg})，尝试 Pane 级回退...")
+    if pane_id:
+        try:
+            r1 = subprocess.run([*herdr_cmd, "pane", "send-text", pane_id, message], capture_output=True, text=True)
+            time.sleep(0.25)
+            r2 = subprocess.run([*herdr_cmd, "pane", "send-keys", pane_id, "Enter"], capture_output=True, text=True)
+            if r1.returncode == 0 and r2.returncode == 0:
+                logger.info(f"单向 Pane 回退发送成功 (Pane: {pane_id})！")
+                return True
+            else:
+                logger.error(f"单向 Pane 回退发送失败: send-text code={r1.returncode}, send-keys code={r2.returncode}")
+        except Exception as e:
+            logger.error(f"单向 Pane 发送异常: {e}")
+    return False
 
 
 def run_git(cwd: str, *args: str) -> subprocess.CompletedProcess[str]:

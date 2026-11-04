@@ -353,6 +353,43 @@ class TestHerdrToolkit(unittest.TestCase):
                     res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
                     self.assertFalse(res, "notify_coordinator must return False when prompt output contains json error")
 
+        # 场景 G (重复发送回归): agent_prompt_stalled 表示文本已投递但状态翻转慢，
+        # 必须视为送达成功返回 True，且绝不触发 pane send-text 回退（否则主控收到两条重复消息）。
+        def mock_run_stalled(cmd, *args, **kwargs):
+            if "agent" in cmd and "prompt" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 1,
+                    stdout='{"error":{"code":"agent_prompt_stalled","message":"agent prompt produced no observed working or blocked state within 5000 ms; current status is done"},"id":"cli:agent:prompt"}',
+                    stderr="",
+                )
+            if "pane" in cmd and "send-text" in cmd:
+                raise AssertionError("agent_prompt_stalled 不应触发 pane send-text 回退重发")
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+        with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
+            with patch("core.herdr_watch.get_agent_info", return_value={"status": "done", "data": {"pane_id": "w0:p8"}}):
+                with patch("subprocess.run", side_effect=mock_run_stalled):
+                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    self.assertTrue(res, "agent_prompt_stalled 应视为已送达并返回 True，不得回退重发")
+
+        # 场景 H: timeout 错误码同样表示已投递，必须返回 True 且不回退。
+        def mock_run_timeout(cmd, *args, **kwargs):
+            if "agent" in cmd and "prompt" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 1,
+                    stdout='{"error":{"code":"timeout","message":"caller timeout expired"},"id":"cli:agent:prompt"}',
+                    stderr="",
+                )
+            if "pane" in cmd and "send-text" in cmd:
+                raise AssertionError("timeout 不应触发 pane send-text 回退重发")
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+        with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
+            with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
+                with patch("subprocess.run", side_effect=mock_run_timeout):
+                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    self.assertTrue(res, "timeout 应视为已送达并返回 True，不得回退重发")
+
     def test_idle_alert_parser_arguments(self):
         """Test that --idle-alert-grace and --idle-grace are supported."""
         sys.path.insert(0, str(TOOLKIT_ROOT))
