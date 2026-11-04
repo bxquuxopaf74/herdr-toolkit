@@ -342,10 +342,10 @@ def is_herdr_available(herdr_cmd: list[str]) -> bool:
 
 
 def is_pane_id_format(target: Optional[str]) -> bool:
-    """判断字符串是否为标准的 Herdr pane_id 格式 (如 w0:p8 或 p8)"""
+    """判断字符串是否为标准的 Herdr pane_id 格式 (如 w0:p8、w2S:p3H 或 p8)"""
     if not target or not isinstance(target, str):
         return False
-    return bool(re.match(r"^(?:w\d+:)?p[a-zA-Z0-9]+$", target.strip()))
+    return bool(re.match(r"^(?:w[a-zA-Z0-9]+:)?p[a-zA-Z0-9]+$", target.strip()))
 
 
 def get_pane_info(herdr_cmd: list[str], pane_id: str) -> dict[str, Any]:

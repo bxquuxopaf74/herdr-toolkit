@@ -217,6 +217,8 @@ class TestHerdrToolkit(unittest.TestCase):
 
         self.assertTrue(is_pane_id_format("w0:p8"))
         self.assertTrue(is_pane_id_format("w16:p1"))
+        self.assertTrue(is_pane_id_format("w2S:p3H"))
+        self.assertTrue(is_pane_id_format("w2S:p1G"))
         self.assertTrue(is_pane_id_format("p1"))
         self.assertTrue(is_pane_id_format("pB"))
         self.assertFalse(is_pane_id_format("codex"))
