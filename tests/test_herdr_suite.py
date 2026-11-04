@@ -361,8 +361,8 @@ class TestHerdrToolkit(unittest.TestCase):
             if "agent" in cmd and "prompt" in cmd:
                 return subprocess.CompletedProcess(
                     cmd, 1,
-                    stdout='{"error":{"code":"agent_prompt_stalled","message":"agent prompt produced no observed working or blocked state within 5000 ms; current status is done"},"id":"cli:agent:prompt"}',
-                    stderr="",
+                    stdout="",
+                    stderr='{"error":{"code":"agent_prompt_stalled","message":"agent prompt produced no observed working or blocked state within 5000 ms; current status is done"},"id":"cli:agent:prompt"}',
                 )
             if "pane" in cmd and "send-text" in cmd:
                 raise AssertionError("agent_prompt_stalled 不应触发 pane send-text 回退重发")

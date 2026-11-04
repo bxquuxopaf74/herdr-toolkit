@@ -470,19 +470,26 @@ _DELIVERED_DESPITE_ERROR_CODES = frozenset({"agent_prompt_stalled", "timeout"})
 
 
 def _prompt_error_code(proc: subprocess.CompletedProcess) -> str | None:
-    """从 `herdr agent prompt` 输出中提取结构化错误码；无法解析返回 None。"""
+    """从 `herdr agent prompt` 输出中提取结构化错误码；无法解析返回 None。
+
+    Herdr CLI 将错误 JSON 输出到 stderr（实测），stdout 为空；为兼容两种流，
+    优先解析 stderr，再回退解析 stdout。
+    """
     if proc.returncode == 0:
         return None
-    try:
-        out_json = json.loads(proc.stdout)
-        if isinstance(out_json, dict):
-            err = out_json.get("error")
-            if isinstance(err, dict) and err.get("code"):
-                return str(err["code"])
-            if isinstance(err, str) and err:
-                return err
-    except Exception:
-        pass
+    for raw in (proc.stderr, proc.stdout):
+        if not raw or not raw.strip():
+            continue
+        try:
+            out_json = json.loads(raw.strip())
+            if isinstance(out_json, dict):
+                err = out_json.get("error")
+                if isinstance(err, dict) and err.get("code"):
+                    return str(err["code"])
+                if isinstance(err, str) and err:
+                    return err
+        except Exception:
+            continue
     return None
 
 
