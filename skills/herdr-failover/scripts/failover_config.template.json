@@ -1,23 +1,45 @@
 {
   "schema_version": 1,
+  "selection_policy": "order",
   "candidates": [
     {
       "id": "codex",
+      "aliases": ["cxd", "codex-complex"],
       "cli": "codex",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.2-sol",
       "provider": "custom",
       "reasoning": "high",
       "enabled": true,
       "order": 1
     },
     {
+      "id": "agy",
+      "aliases": ["agy-carbon"],
+      "cli": "agy",
+      "model": "gemini-4-carbon-high",
+      "provider": null,
+      "reasoning": "high",
+      "enabled": true,
+      "order": 2
+    },
+    {
+      "id": "agy-neon",
+      "cli": "agy",
+      "model": "gemini-4-neon-high",
+      "provider": null,
+      "reasoning": "high",
+      "enabled": true,
+      "order": 3
+    },
+    {
       "id": "cby",
+      "aliases": ["codebuddy", "cby-pro"],
       "cli": "codebuddy",
       "model": "deepseek-v4-pro",
       "provider": null,
       "reasoning": "high",
       "enabled": true,
-      "order": 2
+      "order": 4
     },
     {
       "id": "pi",
@@ -26,16 +48,7 @@
       "provider": "gemini",
       "reasoning": "high",
       "enabled": true,
-      "order": 3
-    },
-    {
-      "id": "agy",
-      "cli": "agy",
-      "model": "gemini-3.8-flash",
-      "provider": "gemini",
-      "reasoning": "high",
-      "enabled": true,
-      "order": 4
+      "order": 5
     }
   ]
 }

@@ -16,6 +16,9 @@ cp -f "$TOOLKIT_ROOT/core/herdr_watch.py" "$HOME/.ai-cli/tools/herdr_watch.py"
 cp -f "$TOOLKIT_ROOT/core/herdr_sync_names.py" "$HOME/.ai-cli/tools/herdr_sync_names.py"
 cp -f "$TOOLKIT_ROOT/core/herdr_failover.py" "$HOME/.ai-cli/tools/herdr_failover.py"
 cp -f "$TOOLKIT_ROOT/core/failover_config.template.json" "$HOME/.ai-cli/tools/failover_config.template.json"
+cp -f "$TOOLKIT_ROOT/core/herdr_quota.py" "$HOME/.ai-cli/tools/herdr_quota.py"
+cp -f "$TOOLKIT_ROOT/core/herdr_quota_web.py" "$TOOLKIT_ROOT/core/quota_web."{html,css,js} "$HOME/.ai-cli/tools/"
+cp -f "$TOOLKIT_ROOT/core/quota_config.template.json" "$HOME/.ai-cli/tools/quota_config.template.json"
 chmod +x "$HOME/.ai-cli/tools/"*.py
 
 # 2.5 生成可重定位运行时副本到 Skill（单源一致性，供 cc-switch 云同步）
@@ -29,6 +32,8 @@ echo "-> Installing CLI binaries to ~/.local/bin/..."
 cp -f "$TOOLKIT_ROOT/bin/herdr-watch" "$HOME/.local/bin/herdr-watch"
 cp -f "$TOOLKIT_ROOT/bin/herdr-sync-names" "$HOME/.local/bin/herdr-sync-names"
 cp -f "$TOOLKIT_ROOT/bin/herdr-failover" "$HOME/.local/bin/herdr-failover"
+cp -f "$TOOLKIT_ROOT/bin/herdr-quota" "$HOME/.local/bin/herdr-quota"
+chmod +x "$HOME/.local/bin/herdr-quota"
 chmod +x "$HOME/.local/bin/herdr-watch" "$HOME/.local/bin/herdr-sync-names" "$HOME/.local/bin/herdr-failover"
 
 # 4. 安装/更新智能授权包装脚本到 /usr/local/bin (需 sudo)

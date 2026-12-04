@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,11 +70,13 @@ def _cand(cid, cli="codebuddy", model="deepseek-v4-pro", provider=None, reasonin
 
 DEFAULT_CFG = {
     "schema_version": 1,
+    "selection_policy": "order",
     "candidates": [
-        _cand("codex", "codex", "gpt-6.1-sol", "custom", "high", True, 1),
-        _cand("cby", "codebuddy", "deepseek-v4-pro", None, "high", True, 2),
-        _cand("pi", "pi", "claude-opus-4-6-thinking", "gemini", "high", True, 3),
-        _cand("agy", "agy", "gemini-3.8-flash", "gemini", "high", True, 4),
+        _cand("codex", "codex", "gpt-6.2-sol", "custom", "high", True, 1),
+        _cand("agy", "agy", "gemini-4-carbon-high", None, "high", True, 2),
+        _cand("agy-neon", "agy", "gemini-4-neon-high", None, "high", True, 3),
+        _cand("cby", "codebuddy", "deepseek-v4-pro", None, "high", True, 4),
+        _cand("pi", "pi", "claude-opus-4-6-thinking", "gemini", "high", True, 5),
     ],
 }
 
@@ -159,22 +162,23 @@ def clean_then_quota():
 # ==============================================================================
 
 class TestCandidates(unittest.TestCase):
-    def test_default_order_codex_cby_pi_agy(self):
+    def test_default_order_codex_agy_cby_pi(self):
         ids = [c["id"] for c in sorted(f.DEFAULT_CANDIDATES, key=lambda c: c["order"])]
-        self.assertEqual(ids, ["codex", "cby", "pi", "agy"])
+        self.assertEqual(ids, ["codex", "agy", "agy-neon", "cby", "pi"])
 
     def test_default_models_verified(self):
         by_id = {c["id"]: c for c in f.DEFAULT_CANDIDATES}
-        self.assertEqual(by_id["codex"]["model"], "gpt-6.1-sol")
+        self.assertEqual(by_id["codex"]["model"], "gpt-6.2-sol")
+        self.assertEqual(by_id["agy"]["model"], "gemini-4-carbon-high")
+        self.assertEqual(by_id["agy-neon"]["model"], "gemini-4-neon-high")
         self.assertEqual(by_id["cby"]["model"], "deepseek-v4-pro")
         self.assertEqual(by_id["pi"]["model"], "claude-opus-4-6-thinking")
-        self.assertEqual(by_id["agy"]["model"], "gemini-3.8-flash")
         # reasoning 档位均为 high
         for c in f.DEFAULT_CANDIDATES:
             self.assertEqual(c.get("reasoning"), "high")
 
     def test_build_commands_probe_start_consistent(self):
-        """探活与启动使用同一 model/reasoning 档位参数。"""
+        """探活与启动使用同一 model/reasoning 档位参数；Agy 带档位模型名不传 --effort。"""
         for cand in f.DEFAULT_CANDIDATES:
             cmds = f.build_candidate_commands(cand)
             self.assertIsNotNone(cmds, f"候选 {cand['id']} 应可映射")
@@ -185,6 +189,37 @@ class TestCandidates(unittest.TestCase):
             if cand.get("reasoning"):
                 self.assertIn(cand["reasoning"], probe)
                 self.assertIn(cand["reasoning"], start)
+            if cand["cli"] == "agy" and f.agy_embedded_reasoning(cand["model"]):
+                self.assertNotIn("--effort", cmds["probe_args"])
+                self.assertNotIn("--effort", cmds["start_args"])
+            if cand["cli"] == "codex":
+                self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", cmds["probe_args"])
+                self.assertIn("read-only", cmds["probe_args"])
+                self.assertIn("--ephemeral", cmds["probe_args"])
+
+    def test_legacy_schema_and_agy_tier_rules(self):
+        legacy_cfg = {
+            "schema_version": 1,
+            "candidates": [
+                _cand("codex", "codex", "gpt-6.1-sol", "custom", "high", True, 1),
+                _cand("agy", "agy", "gemini-3.8-flash", "gemini", "high", True, 2),
+            ],
+        }
+        ok, errs = f.validate_candidate_config(legacy_cfg)
+        self.assertTrue(ok, errs)
+        legacy_agy = f.build_candidate_commands(legacy_cfg["candidates"][1])
+        self.assertIn("--effort", legacy_agy["start_args"])
+        self.assertIn("high", legacy_agy["start_args"])
+
+        tiered_agy_probe = f.build_coordinator_probe_spec("agy", "gemini-4-hydrogen-low", reasoning="low")
+        self.assertIsNotNone(tiered_agy_probe)
+        self.assertNotIn("--effort", tiered_agy_probe["args"])
+        self.assertIn("--sandbox", tiered_agy_probe["args"])
+        self.assertNotIn("--dangerously-skip-permissions", tiered_agy_probe["args"])
+
+        # 带档位模型与矛盾 reasoning 一律 blocked
+        self.assertIsNone(f.build_candidate_commands(_cand("bad-agy", "agy", "gemini-4-hydrogen-low", reasoning="high")))
+        self.assertIsNone(f.build_coordinator_probe_spec("agy", "gemini-4-hydrogen-low", reasoning="high"))
 
     def test_unknown_cli_blocked(self):
         self.assertIsNone(f.build_candidate_commands(_cand("x", "nonexistent", "m")))
@@ -701,17 +736,22 @@ class TestRelocatableRuntime(unittest.TestCase):
         self.assertEqual(core_watch, skill_watch)
 
     def test_launcher_self_relative_no_fixed_path(self):
-        bash_launcher = (TOOLKIT_ROOT / "skills" / "herdr-failover" / "scripts" / "herdr-failover").read_text()
-        self.assertIn("BASH_SOURCE", bash_launcher)
-        bash_code = "\n".join(l for l in bash_launcher.splitlines() if not l.strip().startswith("#"))
-        self.assertNotIn("/home/", bash_code)
-        self.assertNotIn("C:\\Users", bash_code)
-        cmd_launcher = (TOOLKIT_ROOT / "skills" / "herdr-failover" / "scripts" / "herdr-failover.cmd").read_text()
-        self.assertIn("%~dp0", cmd_launcher)
-        self.assertIn("py -3", cmd_launcher)
-        cmd_code = "\n".join(l for l in cmd_launcher.splitlines() if not l.strip().lower().startswith("rem"))
-        self.assertNotIn("C:\\Users\\20636", cmd_code)
-        self.assertNotIn("Y:\\", cmd_code)
+        for name in ("herdr-failover", "herdr-quota"):
+            bash_launcher = (TOOLKIT_ROOT / "skills" / "herdr-failover" / "scripts" / name).read_text()
+            self.assertIn("BASH_SOURCE", bash_launcher)
+            bash_code = "\n".join(l for l in bash_launcher.splitlines() if not l.strip().startswith("#"))
+            self.assertNotIn("/home/", bash_code)
+            self.assertNotIn("C:\\Users", bash_code)
+            cmd_launcher = (TOOLKIT_ROOT / "skills" / "herdr-failover" / "scripts" / f"{name}.cmd").read_text()
+            self.assertIn("%~dp0", cmd_launcher)
+            self.assertIn("py -3", cmd_launcher)
+            cmd_code = "\n".join(l for l in cmd_launcher.splitlines() if not l.strip().lower().startswith("rem"))
+            self.assertNotIn("C:\\Users\\20636", cmd_code)
+            self.assertNotIn("Y:\\", cmd_code)
+        bin_quota_cmd = (TOOLKIT_ROOT / "bin" / "herdr-quota.cmd").read_text()
+        self.assertIn("%~dp0", bin_quota_cmd)
+        self.assertIn("py -3", bin_quota_cmd)
+        self.assertIn("herdr_quota.py", bin_quota_cmd)
 
     def test_cmd_launcher_documents_prerequisites(self):
         cmd_launcher = (TOOLKIT_ROOT / "skills" / "herdr-failover" / "scripts" / "herdr-failover.cmd").read_text()
@@ -746,7 +786,14 @@ class TestRelocatableRuntime(unittest.TestCase):
             # 迁移后 config show 也应可用（模板随包分发）
             r3 = subprocess.run([str(launcher), "config", "show"], capture_output=True, text=True, timeout=30)
             self.assertEqual(r3.returncode, 0, r3.stderr)
-            self.assertIn("gpt-6.1-sol", r3.stdout)
+            self.assertIn("gpt-6.2-sol", r3.stdout)
+            quota_launcher = dest / "scripts" / "herdr-quota"
+            if quota_launcher.exists():
+                rq = subprocess.run([str(quota_launcher), "--help"], capture_output=True, text=True, timeout=30)
+                self.assertEqual(rq.returncode, 0, rq.stderr)
+                rq2 = subprocess.run([str(quota_launcher), "diagnose"], capture_output=True, text=True, timeout=30)
+                self.assertIn(rq2.returncode, (0, 1))
+                self.assertIn("gemini-4-hydrogen-low", rq2.stdout)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -941,6 +988,143 @@ class TestDeregisterTask(unittest.TestCase):
                 self.assertFalse(f.deregister_task("grp", "t1"))  # 已不存在
         finally:
             os.unlink(tmp.name)
+
+
+# ==============================================================================
+# 15. Quota 集成路由、候选耗尽接续与在途热重载保护
+# ==============================================================================
+
+class TestFailoverQuotaIntegration(unittest.TestCase):
+    def setUp(self):
+        import herdr_quota as quota
+        self.quota = quota
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.qcfg_path = TOOLKIT_ROOT / "core" / "quota_config.template.json"
+        self.qdb_path = self.root / "quota.sqlite3"
+        self.store = quota.QuotaStore(self.qdb_path)
+        self.qcfg, _ = quota.load_config(self.qcfg_path)
+
+    def test_order_policy_skips_cooling_and_deprecated_keeps_unknown_usable(self):
+        agy_carbon = self.quota.find_profile(self.qcfg, "agy:gemini-4-carbon-high")
+        self.store.record(agy_carbon, "unknown", "cooldown", source="watch", until=time.time() + 600)
+        candidates = [
+            {"id": "old-codex", "cli": "codex", "model": "gpt-6.1-sol", "reasoning": "high",
+             "deprecated": True, "replaced_by": "codex", "enabled": True, "order": 1},
+            _cand("agy", "agy", "gemini-4-carbon-high", None, "high", True, 2),
+            _cand("agy-neon", "agy", "gemini-4-neon-high", None, "high", True, 3),
+        ]
+        probed = []
+        def fake_probe(binary, args, name, logger=None):
+            probed.append(name)
+            return True
+        with mock.patch.object(f, "probe_cli_with_nonce", side_effect=fake_probe):
+            sel, _ = f.select_backup_cli(
+                candidates, "codex", logging.getLogger("t"),
+                selection_policy="order",
+                quota_config_path=self.qcfg_path,
+                quota_state_path=self.qdb_path,
+            )
+        self.assertEqual(sel["id"], "agy-neon")
+        self.assertEqual(probed, ["agy-neon"])
+
+    def test_quota_policy_routes_complex_with_confirmed_balance_priority(self):
+        # Set equal priority in custom quota config so known expiring balance on neon wins over unknown carbon.
+        custom_qcfg = json.loads(self.qcfg_path.read_text(encoding="utf-8"))
+        for p in custom_qcfg["profiles"]:
+            if p["id"] in ("agy-carbon-high", "agy-neon-high"):
+                p["priority"] = 30
+                p["weight"] = 1
+        custom_path = self.root / "quota_custom.json"
+        custom_path.write_text(json.dumps(custom_qcfg), encoding="utf-8")
+        neon = self.quota.find_profile(self.qcfg, "agy:gemini-4-neon-high")
+        self.store.record(neon, "model", "daily", remaining=55, source="manual", until=time.time() + 600)
+
+        candidates = [
+            _cand("agy", "agy", "gemini-4-carbon-high", None, "high", True, 1),
+            _cand("agy-neon", "agy", "gemini-4-neon-high", None, "high", True, 2),
+        ]
+        with mock.patch.object(self.quota, "find_cli_executable", side_effect=lambda c: c), \
+             mock.patch.object(f, "probe_cli_with_nonce", return_value=True):
+            sel, _ = f.select_backup_cli(
+                candidates, "codex", logging.getLogger("t"),
+                selection_policy="quota",
+                quota_config_path=custom_path,
+                quota_state_path=self.qdb_path,
+            )
+        self.assertEqual(sel["id"], "agy-neon")
+
+    def test_backup_exhausted_switches_only_with_registered_tasks(self):
+        # 1) With registered tasks: backup pane goes clean -> quota exhausted -> switches to next candidate.
+        reads = {"w0:p1": ["", quota_output(), quota_output()], "w0:p9": ["", quota_output(), quota_output()]}
+        def read_by_target(cmd, target, lines=40):
+            seq = reads.get(target, [""])
+            return seq.pop(0) if len(seq) > 1 else seq[0]
+
+        selected_seq = []
+        def fake_select(candidates, self_type, logger, **kwargs):
+            ex = set(kwargs.get("exclude_ids", ()))
+            if "agy" not in ex:
+                selected_seq.append("agy")
+                return _cand("agy", "agy", "gemini-4-carbon-high"), {"binary": "agy", "probe_args": [], "start_args": ["--model", "gemini-4-carbon-high"]}
+            selected_seq.append("cby")
+            return _cand("cby", "codebuddy", "deepseek-v4-pro"), {"binary": "codebuddy", "probe_args": [], "start_args": ["--model", "deepseek-v4-pro"]}
+
+        tab_seq = iter(["w0:p9", "w0:p10"])
+        states, _ = run_loop({
+            "read_agent_output": read_by_target,
+            "has_unfinished_work": lambda g, cmd: True,
+            "select_backup_cli": fake_select,
+            "create_failover_tab": lambda *a, **k: next(tab_seq, "w0:p11"),
+        }, dry_run=False, probe_interval=300, check_interval=10, limit=500)
+        self.assertEqual(selected_seq, ["agy", "cby"])
+        self.assertTrue(any((s.get("backup_cli") or {}).get("name") == "cby" for s in states))
+
+        # 2) Without registered tasks once backup is running: backup exhaustion must NOT switch.
+        reads2 = {"w0:p1": ["", quota_output(), quota_output()], "w0:p9": ["", quota_output(), quota_output()]}
+        def read_by_target2(cmd, target, lines=40):
+            seq = reads2.get(target, [""])
+            return seq.pop(0) if len(seq) > 1 else seq[0]
+
+        has_work_calls = {"n": 0}
+        def work_then_empty(g, cmd):
+            has_work_calls["n"] += 1
+            return has_work_calls["n"] == 1
+
+        selected_seq2 = []
+        def fake_select2(candidates, self_type, logger, **kwargs):
+            selected_seq2.append("agy")
+            return _cand("agy", "agy", "gemini-4-carbon-high"), {"binary": "agy", "probe_args": [], "start_args": ["--model", "gemini-4-carbon-high"]}
+
+        states2, _ = run_loop({
+            "read_agent_output": read_by_target2,
+            "has_unfinished_work": work_then_empty,
+            "select_backup_cli": fake_select2,
+        }, dry_run=False, probe_interval=300, check_interval=10, limit=500)
+        self.assertEqual(selected_seq2, ["agy"])
+
+    def test_hot_reload_does_not_affect_inflight_backup(self):
+        cfg_a = {"schema_version": 1, "candidates": [_cand("agy", "agy", "gemini-4-carbon-high", order=1)]}
+        cfg_b = {"schema_version": 1, "candidates": [_cand("cby", "codebuddy", "deepseek-v4-pro", order=1)]}
+        n = {"c": 0}
+        def cfg_seq():
+            n["c"] += 1
+            return (cfg_a, "default") if n["c"] <= 3 else (cfg_b, "user")
+
+        def sel(candidates, self_type, logger):
+            return candidates[0], {"binary": "agy", "probe_args": [], "start_args": ["--model", "gemini-4-carbon-high"]}
+
+        states, _ = run_loop({
+            "load_candidate_config": cfg_seq,
+            "read_agent_output": clean_then_quota(),
+            "has_unfinished_work": lambda g, cmd: True,
+            "select_backup_cli": sel,
+        }, dry_run=False, probe_interval=300, check_interval=10, limit=500)
+        recovery_states = [s for s in states if s.get("status") == "recovery_detected"]
+        self.assertTrue(recovery_states)
+        for s in recovery_states:
+            self.assertEqual((s.get("backup_cli") or {}).get("name"), "agy")
 
 
 if __name__ == "__main__":

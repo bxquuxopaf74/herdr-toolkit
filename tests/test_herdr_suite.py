@@ -284,7 +284,7 @@ class TestHerdrToolkit(unittest.TestCase):
         with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
             with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
                 with patch("subprocess.run", side_effect=mock_run_prompt_success):
-                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    res = notify_coordinator(["herdr"], "w0:p8", "prompt success", logger, max_wait_seconds=5)
                     self.assertTrue(res, "notify_coordinator should return True when prompt succeeds")
 
         # 场景 B: Prompt 失败且无法获取 pane_id / agent_not_found -> 必须返回 False (原代码错误返回 True)
@@ -296,7 +296,7 @@ class TestHerdrToolkit(unittest.TestCase):
         with patch("core.herdr_watch.resolve_coordinator_target", return_value=(None, None, "not found")):
             with patch("core.herdr_watch.get_agent_info", return_value={"status": "unknown", "data": {}}):
                 with patch("subprocess.run", side_effect=mock_run_prompt_fail):
-                    res = notify_coordinator(["herdr"], "codex", "hello", logger, max_wait_seconds=1)
+                    res = notify_coordinator(["herdr"], "codex", "unknown agent", logger, max_wait_seconds=1)
                     self.assertFalse(res, "notify_coordinator must return False when resolution & prompt fail")
 
         # 场景 C: Prompt 失败，但通过 Pane 级回退成功 -> 返回 True
@@ -310,7 +310,7 @@ class TestHerdrToolkit(unittest.TestCase):
         with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
             with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
                 with patch("subprocess.run", side_effect=mock_run_pane_fallback_success):
-                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    res = notify_coordinator(["herdr"], "w0:p8", "pane fallback", logger, max_wait_seconds=5)
                     self.assertTrue(res, "notify_coordinator should return True when pane fallback succeeds")
 
         # 场景 D: Prompt 失败且 Pane 级回退也失败 -> 必须返回 False (原代码错误返回 True)
@@ -324,7 +324,7 @@ class TestHerdrToolkit(unittest.TestCase):
         with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
             with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
                 with patch("subprocess.run", side_effect=mock_run_all_fail):
-                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    res = notify_coordinator(["herdr"], "w0:p8", "both channels failed", logger, max_wait_seconds=5)
                     self.assertFalse(res, "notify_coordinator must return False when both prompt and pane fallback fail")
 
         # 场景 E (核心回归测试): returncode != 0 但 stdout 包含 "working" 关键字，且 Pane 回退失败 -> 坚决不能假成功，必须返回 False
@@ -338,7 +338,7 @@ class TestHerdrToolkit(unittest.TestCase):
         with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
             with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
                 with patch("subprocess.run", side_effect=mock_run_nonzero_with_working_stdout):
-                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    res = notify_coordinator(["herdr"], "w0:p8", "nonzero result", logger, max_wait_seconds=5)
                     self.assertFalse(res, "notify_coordinator must NOT report success when returncode != 0 even if stdout contains 'working'")
 
         # 场景 F (结构化 JSON 错误回归): returncode == 0 但 stdout 为 {"error": "..."}，且 Pane 回退失败 -> 必须返回 False
@@ -352,7 +352,7 @@ class TestHerdrToolkit(unittest.TestCase):
         with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
             with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
                 with patch("subprocess.run", side_effect=mock_run_json_error):
-                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    res = notify_coordinator(["herdr"], "w0:p8", "structured error", logger, max_wait_seconds=5)
                     self.assertFalse(res, "notify_coordinator must return False when prompt output contains json error")
 
         # 场景 G (重复发送回归): agent_prompt_stalled 表示文本已投递但状态翻转慢，
@@ -371,7 +371,7 @@ class TestHerdrToolkit(unittest.TestCase):
         with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
             with patch("core.herdr_watch.get_agent_info", return_value={"status": "done", "data": {"pane_id": "w0:p8"}}):
                 with patch("subprocess.run", side_effect=mock_run_stalled):
-                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    res = notify_coordinator(["herdr"], "w0:p8", "stalled", logger, max_wait_seconds=5)
                     self.assertTrue(res, "agent_prompt_stalled 应视为已送达并返回 True，不得回退重发")
 
         # 场景 H: timeout 错误码同样表示已投递，必须返回 True 且不回退。
@@ -389,7 +389,7 @@ class TestHerdrToolkit(unittest.TestCase):
         with patch("core.herdr_watch.resolve_coordinator_target", return_value=("w0:p8", "w0:p8", None)):
             with patch("core.herdr_watch.get_agent_info", return_value={"status": "idle", "data": {"pane_id": "w0:p8"}}):
                 with patch("subprocess.run", side_effect=mock_run_timeout):
-                    res = notify_coordinator(["herdr"], "w0:p8", "hello", logger, max_wait_seconds=5)
+                    res = notify_coordinator(["herdr"], "w0:p8", "timeout", logger, max_wait_seconds=5)
                     self.assertTrue(res, "timeout 应视为已送达并返回 True，不得回退重发")
 
     def test_idle_alert_parser_arguments(self):

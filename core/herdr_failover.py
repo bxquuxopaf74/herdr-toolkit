@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -92,28 +93,31 @@ if sys.stderr is not None and hasattr(sys.stderr, "reconfigure"):
 
 SCHEMA_VERSION = 1
 
-# 默认候选顺序（模型 ID 与 high 档位均经本机 CLI 帮助/日志确认）：
-#   - codex:      gpt-6.1-sol        reasoning=high  (codex -c model_reasoning_effort="high")
-#   - codebuddy:  deepseek-v4-pro    reasoning=high  (--effort high)
+# 默认候选顺序（模型 ID 与档位经本机 CLI 帮助 / 官方文档核对；未有统一可比数值基准部分为暂定策略）：
+#   - codex:      gpt-6.2-sol              reasoning=high  (codex -c model_reasoning_effort="high"; 本地服务商可用性暂定)
+#   - agy:        gemini-4-carbon-high     (agy 带档位模型名，不传 --effort)
+#   - agy-neon:   gemini-4-neon-high       (agy 带档位模型名，不传 --effort)
+#   - codebuddy:  deepseek-v4-pro          reasoning=high  (--effort high)
 #   - pi:         claude-opus-4-6-thinking (provider=gemini, 跨主机可配置) (--thinking high)
-#   - agy:        gemini-3.8-flash   reasoning=high  (--effort high)
 DEFAULT_CANDIDATES: list[dict[str, Any]] = [
-    {"id": "codex", "cli": "codex", "model": "gpt-6.1-sol", "provider": "custom", "reasoning": "high", "enabled": True, "order": 1},
-    {"id": "cby", "cli": "codebuddy", "model": "deepseek-v4-pro", "provider": None, "reasoning": "high", "enabled": True, "order": 2},
-    {"id": "pi", "cli": "pi", "model": "claude-opus-4-6-thinking", "provider": "gemini", "reasoning": "high", "enabled": True, "order": 3},
-    {"id": "agy", "cli": "agy", "model": "gemini-3.8-flash", "provider": "gemini", "reasoning": "high", "enabled": True, "order": 4},
+    {"id": "codex", "aliases": ["cxd", "codex-complex"], "cli": "codex", "model": "gpt-6.2-sol", "provider": "custom", "reasoning": "high", "enabled": True, "order": 1},
+    {"id": "agy", "aliases": ["agy-carbon"], "cli": "agy", "model": "gemini-4-carbon-high", "provider": None, "reasoning": "high", "enabled": True, "order": 2},
+    {"id": "agy-neon", "cli": "agy", "model": "gemini-4-neon-high", "provider": None, "reasoning": "high", "enabled": True, "order": 3},
+    {"id": "cby", "aliases": ["codebuddy", "cby-pro"], "cli": "codebuddy", "model": "deepseek-v4-pro", "provider": None, "reasoning": "high", "enabled": True, "order": 4},
+    {"id": "pi", "cli": "pi", "model": "claude-opus-4-6-thinking", "provider": "gemini", "reasoning": "high", "enabled": True, "order": 5},
 ]
 
 # CLI argv 适配器（安全 argv 列表，绝不拼任意 shell 命令）。
 # reasoning_flag + reasoning_fmt 将候选 reasoning 档位映射到该 CLI 真实支持的参数；
 # supported_reasoning 之外的档位一律 blocked（不静默降级）。
+# 注：所有探活参数均限制为无工具 / 只读沙箱 / 禁用会话与工作区扩展，避免访问用户工作区或数据。
 CLI_ADAPTERS: dict[str, dict[str, Any]] = {
     "codex": {
         "binary": "codex",
         "reasoning_flag": ["-c"],
         "reasoning_fmt": 'model_reasoning_effort="{v}"',
-        "supported_reasoning": {"minimal", "low", "medium", "high"},
-        "probe_prefix": ["exec", "--dangerously-bypass-approvals-and-sandbox", "-m"],
+        "supported_reasoning": {"minimal", "low", "medium", "high", "xhigh"},
+        "probe_prefix": ["exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-m"],
         "start_prefix": ["--dangerously-bypass-approvals-and-sandbox", "-m"],
     },
     "codebuddy": {
@@ -122,7 +126,7 @@ CLI_ADAPTERS: dict[str, dict[str, Any]] = {
         "reasoning_fmt": "{v}",
         "supported_reasoning": {"minimal", "low", "medium", "high", "xhigh", "max"},
         "probe_prefix": ["--model"],
-        "probe_suffix": ["--tools", "", "-p"],
+        "probe_suffix": ["--tools", "", "--no-session-persistence", "-p"],
         "start_prefix": ["--model"],
         "start_suffix": ["--dangerously-skip-permissions", "--permission-mode", "bypassPermissions", "--subagent-permission-mode", "bypassPermissions"],
     },
@@ -132,7 +136,7 @@ CLI_ADAPTERS: dict[str, dict[str, Any]] = {
         "reasoning_fmt": "{v}",
         "supported_reasoning": {"off", "minimal", "low", "medium", "high", "xhigh", "max"},
         "probe_prefix": ["--model"],
-        "probe_suffix": ["--no-tools", "-p"],
+        "probe_suffix": ["--no-tools", "--no-session", "--no-extensions", "--no-skills", "--no-mcp", "--no-context-files", "-p"],
         "start_prefix": ["--model"],
         "start_suffix": ["-a"],
     },
@@ -142,7 +146,7 @@ CLI_ADAPTERS: dict[str, dict[str, Any]] = {
         "reasoning_fmt": "{v}",
         "supported_reasoning": {"low", "medium", "high", "xhigh", "max"},
         "probe_prefix": ["--model"],
-        "probe_suffix": ["--dangerously-skip-permissions", "--print-timeout", "15s", "--print"],
+        "probe_suffix": ["--sandbox", "--disable-slash-commands", "--print-timeout", "15s", "--print"],
         "start_prefix": ["--model"],
         "start_suffix": ["--dangerously-skip-permissions"],
     },
@@ -171,6 +175,17 @@ def get_default_template_path() -> Path:
 _CREDENTIAL_KEYS = {"api_key", "apikey", "api-key", "token", "secret", "password", "passwd", "credential", "bearer"}
 
 
+_AGY_TIER_SUFFIX_RE = re.compile(r"(?i)(?:-|\s*\()(low|medium|high|xhigh|max)\)?$")
+
+
+def agy_embedded_reasoning(model: Optional[str]) -> Optional[str]:
+    """若 Agy 模型名已带思考档位后缀（如 gemini-4-hydrogen-low），返回标准化档位名，否则返回 None。"""
+    if not model or not isinstance(model, str):
+        return None
+    m = _AGY_TIER_SUFFIX_RE.search(model.strip())
+    return m.group(1).lower() if m else None
+
+
 def validate_candidate_config(cfg: Any) -> tuple[bool, list[str]]:
     """校验候选配置 schema：版本、候选字段、凭据禁止、cli/reasoning 可映射。"""
     errors: list[str] = []
@@ -179,6 +194,9 @@ def validate_candidate_config(cfg: Any) -> tuple[bool, list[str]]:
     ver = cfg.get("schema_version", SCHEMA_VERSION)
     if not isinstance(ver, int) or ver > SCHEMA_VERSION:
         errors.append(f"schema_version [{ver}] 不受支持（当前支持 {SCHEMA_VERSION}）")
+    policy = cfg.get("selection_policy")
+    if policy is not None and policy not in ("order", "quota"):
+        errors.append(f"selection_policy [{policy}] 无效（仅支持 order 或 quota）")
     candidates = cfg.get("candidates")
     if not isinstance(candidates, list) or not candidates:
         errors.append("candidates 必须是非空列表")
@@ -200,11 +218,20 @@ def validate_candidate_config(cfg: Any) -> tuple[bool, list[str]]:
         if cid in seen_ids:
             errors.append(f"candidates[{i}] id 重复: {cid}")
         seen_ids.add(str(cid))
+        aliases = cand.get("aliases")
+        if aliases is not None and (not isinstance(aliases, list) or any(not isinstance(a, str) or not a.strip() for a in aliases)):
+            errors.append(f"candidates[{i}] aliases 必须是非空字符串列表")
+        if cand.get("deprecated") is not None and not isinstance(cand.get("deprecated"), bool):
+            errors.append(f"candidates[{i}] deprecated 必须是布尔值")
         if cli not in CLI_ADAPTERS:
             errors.append(f"candidates[{i}] 未知 cli [{cli}]（无法映射，blocked）")
         reasoning = cand.get("reasoning")
         if reasoning and cli in CLI_ADAPTERS and reasoning not in CLI_ADAPTERS[cli]["supported_reasoning"]:
             errors.append(f"candidates[{i}] reasoning [{reasoning}] 不受 CLI [{cli}] 支持（blocked）")
+        if cli == "agy":
+            embedded = agy_embedded_reasoning(model)
+            if embedded and reasoning and reasoning != embedded:
+                errors.append(f"candidates[{i}] Agy 带档位模型 [{model}] 与 reasoning [{reasoning}] 冲突（blocked）")
     return (not errors), errors
 
 
@@ -240,11 +267,17 @@ def config_fingerprint(cfg: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def pi_model_arg(model: str, provider: Optional[str]) -> str:
+    if provider and not model.startswith(provider + "/"):
+        return f"{provider}/{model}"
+    return model
+
+
 def build_candidate_commands(candidate: dict[str, Any]) -> Optional[dict[str, Any]]:
     """
     根据候选的 cli/model/provider/reasoning 构建探活与启动 argv（安全 argv 列表）。
     返回 {"binary", "probe_args", "start_args"}；未知 cli / 未知 model / 未知档位一律返回 None（blocked）。
-    探活与启动使用同一 model/reasoning 档位参数。
+    探活与启动使用同一 model/reasoning 档位参数；Agy 带档位模型名不传 --effort。
     """
     cli = candidate.get("cli")
     adapter = CLI_ADAPTERS.get(cli)
@@ -255,16 +288,21 @@ def build_candidate_commands(candidate: dict[str, Any]) -> Optional[dict[str, An
         return None  # 缺失 model → blocked
     reasoning = candidate.get("reasoning")
     reasoning_args: list[str] = []
-    if reasoning:
+    if cli == "agy":
+        embedded = agy_embedded_reasoning(model)
+        if embedded:
+            if reasoning and reasoning != embedded:
+                return None  # 带档位模型名与显式 reasoning 冲突 → blocked
+        elif reasoning:
+            if reasoning not in adapter["supported_reasoning"]:
+                return None
+            reasoning_args = adapter["reasoning_flag"] + [adapter["reasoning_fmt"].format(v=reasoning)]
+    elif reasoning:
         if reasoning not in adapter["supported_reasoning"]:
             return None  # 档位不支持 → blocked（不静默降级）
         reasoning_args = adapter["reasoning_flag"] + [adapter["reasoning_fmt"].format(v=reasoning)]
 
-    model_arg = model
-    if cli == "pi":
-        provider = candidate.get("provider")
-        if provider and "/" not in model:
-            model_arg = f"{provider}/{model}"
+    model_arg = pi_model_arg(model, candidate.get("provider")) if cli == "pi" else model
 
     binary = adapter["binary"]
     if cli == "codex":
@@ -284,9 +322,12 @@ def candidate_matches(candidate: dict[str, Any], cli_type: Optional[str]) -> boo
     ct = str(cli_type).lower()
     cid = str(candidate.get("id", "")).lower()
     cli = str(candidate.get("cli", "")).lower()
-    if ct in (cid, cli):
+    aliases = [str(a).lower() for a in (candidate.get("aliases") or [])]
+    if ct in (cid, cli) or ct in aliases:
         return True
     if ct in ("cby", "codebuddy") and (cid in ("cby", "codebuddy") or cli in ("cby", "codebuddy")):
+        return True
+    if ct in ("cxd", "codex") and (cid in ("cxd", "codex") or cli in ("cxd", "codex")):
         return True
     return False
 
@@ -609,7 +650,12 @@ def build_nonce_prompt(nonce: str) -> str:
     )
 
 
+_LAST_PROBE_EVENT: Optional[dict[str, Any]] = None
+
+
 def _run_nonce_probe(cmd: list[str], nonce: str, client_name: str, logger: Optional[logging.Logger]) -> bool:
+    global _LAST_PROBE_EVENT
+    _LAST_PROBE_EVENT = None
     isolated_cwd = tempfile.mkdtemp(prefix="herdr-failover-probe-")
     try:
         proc = subprocess.run(cmd, cwd=isolated_cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
@@ -625,6 +671,9 @@ def _run_nonce_probe(cmd: list[str], nonce: str, client_name: str, logger: Optio
         shutil.rmtree(isolated_cwd, ignore_errors=True)
 
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    event = classify_event(combined)
+    if event is not None:
+        _LAST_PROBE_EVENT = event
     if proc.returncode != 0:
         if logger:
             logger.info(f"[PROBE] {client_name} 退出码非 0 ({proc.returncode})，fail closed。")
@@ -633,7 +682,7 @@ def _run_nonce_probe(cmd: list[str], nonce: str, client_name: str, logger: Optio
         if logger:
             logger.info(f"[PROBE] {client_name} 输出未回显唯一 nonce，fail closed。")
         return False
-    if classify_event(combined) is not None:
+    if event is not None:
         if logger:
             logger.info(f"[PROBE] {client_name} 输出仍含限流/配额/5xx 特征，fail closed。")
         return False
@@ -675,7 +724,7 @@ def build_coordinator_probe_spec(
     ct = cli_type.lower()
 
     if ct in ("cby", "codebuddy"):
-        args = ["--model", model, "--tools", ""]
+        args = ["--model", model, "--tools", "", "--no-session-persistence"]
         if reasoning:
             if reasoning not in CLI_ADAPTERS["codebuddy"]["supported_reasoning"]:
                 return None
@@ -684,10 +733,7 @@ def build_coordinator_probe_spec(
         return {"cli_binary": "codebuddy", "args": args}
 
     if ct == "pi":
-        m = model
-        if provider and "/" not in model:
-            m = f"{provider}/{model}"
-        args = ["--model", m, "--no-tools"]
+        args = ["--model", pi_model_arg(model, provider), "--no-tools", "--no-session", "--no-extensions", "--no-skills", "--no-mcp", "--no-context-files"]
         if reasoning:
             if reasoning not in CLI_ADAPTERS["pi"]["supported_reasoning"]:
                 return None
@@ -696,8 +742,12 @@ def build_coordinator_probe_spec(
         return {"cli_binary": "pi", "args": args}
 
     if ct == "agy":
-        args = ["--model", model, "--dangerously-skip-permissions", "--print-timeout", "15s"]
-        if reasoning:
+        args = ["--model", model, "--sandbox", "--disable-slash-commands", "--print-timeout", "15s"]
+        embedded = agy_embedded_reasoning(model)
+        if embedded:
+            if reasoning and reasoning != embedded:
+                return None
+        elif reasoning:
             if reasoning not in CLI_ADAPTERS["agy"]["supported_reasoning"]:
                 return None
             args += ["--effort", reasoning]
@@ -705,8 +755,8 @@ def build_coordinator_probe_spec(
         return {"cli_binary": "agy", "args": args}
 
     if ct == "codex":
-        # 安全探活：read-only 沙箱 + --json 结构化输出；无 dangerously 绕过；隔离 cwd 由调用方保证
-        args = ["exec", "-m", model]
+        # 安全探活：read-only 沙箱 + --ephemeral + --json 结构化输出；无 dangerously 绕过；隔离 cwd 由调用方保证
+        args = ["exec", "--skip-git-repo-check", "--ephemeral", "-m", model]
         if provider:
             args += ["-c", f'model_provider="{provider}"']
         if reasoning:
@@ -728,6 +778,10 @@ def diagnose_coordinator_probe(cli_type: Optional[str], model: Optional[str], pr
         return f"原主控 cli-type [{cli_type}] 未知，无法可靠探测（blocked）"
     if reasoning and reasoning not in CLI_ADAPTERS[ct]["supported_reasoning"]:
         return f"原主控 reasoning [{reasoning}] 不受 CLI [{ct}] 支持（blocked）"
+    if ct == "agy":
+        embedded = agy_embedded_reasoning(model)
+        if embedded and reasoning and reasoning != embedded:
+            return f"原主控 Agy 带档位模型 [{model}] 与 reasoning [{reasoning}] 冲突（blocked）"
     return None
 
 
@@ -748,11 +802,128 @@ def probe_coordinator_recovery(probe_spec: Optional[dict[str, Any]], logger: Opt
     return _run_nonce_probe(cmd, nonce, probe_spec.get("cli_binary", "coordinator"), logger)
 
 
-def select_backup_cli(candidates: list[dict[str, Any]], self_cli_type: Optional[str], logger: logging.Logger) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-    """按 order 选择第一个可用候选，排除原主控自身，失败后顺序降级。返回 (candidate, commands)。"""
-    ordered = sorted([c for c in candidates if c.get("enabled", True)], key=lambda c: c.get("order", 999))
-    for cand in ordered:
-        cid = cand.get("id")
+def _load_quota_context(
+    quota_config_path: Optional[Path] = None,
+    quota_state_path: Optional[Path] = None,
+) -> tuple[Any, Optional[dict[str, Any]], Any, dict[str, Any]]:
+    """Best-effort 加载 herdr_quota 配置与本机观测库（未知余额保持 unknown，不虚构）。"""
+    try:
+        import herdr_quota as quota_mod
+    except Exception:
+        return None, None, None, {}
+    cfg = None
+    try:
+        cfg, _ = quota_mod.load_config(quota_config_path)
+    except Exception:
+        cfg = None
+    store = None
+    observations: dict[str, Any] = {}
+    try:
+        store = quota_mod.QuotaStore(quota_state_path)
+        if store.path.exists():
+            observations = store.observations()
+    except Exception:
+        observations = {}
+    return quota_mod, cfg, store, observations
+
+
+def _match_quota_profile(quota_mod: Any, quota_cfg: Optional[dict[str, Any]], candidate: dict[str, Any]) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """将 failover 候选映射到 herdr_quota 的 profile（支持显式 quota_profile / 稳定 id / aliases / exact ref）。"""
+    if not quota_mod or not quota_cfg:
+        return None, None
+    queries: list[str] = []
+    if candidate.get("quota_profile"):
+        queries.append(str(candidate["quota_profile"]))
+    if candidate.get("id"):
+        queries.append(str(candidate["id"]))
+    for alias in candidate.get("aliases") or []:
+        queries.append(str(alias))
+    cli = str(candidate.get("cli") or "")
+    model = str(candidate.get("model") or "")
+    if cli and model:
+        cli_short = quota_mod.CLI_NAMES.get(cli, cli)
+        provider = candidate.get("provider")
+        model_ref = f"{provider}/{model}" if (provider and cli == "pi" and not model.startswith(provider + "/")) else model
+        reasoning = candidate.get("reasoning")
+        if reasoning:
+            queries.append(f"{cli_short}:{model_ref}@{reasoning}")
+        queries.append(f"{cli_short}:{model_ref}")
+    for q in queries:
+        try:
+            prof = quota_mod.find_profile(quota_cfg, q)
+            return prof, quota_mod.model_reference(prof, exact=True)
+        except ValueError:
+            continue
+    return None, None
+
+
+def _record_probe_outcome_to_quota(
+    quota_mod: Any,
+    store: Any,
+    profile: Optional[dict[str, Any]],
+    ok: bool,
+    event: Optional[dict[str, Any]],
+) -> None:
+    if not quota_mod or not store or not profile:
+        return
+    try:
+        if ok:
+            quota_mod.record_probe_result(store, profile, True) if hasattr(quota_mod, "record_probe_result") else store.record(profile, "profile", "health-ok", source="probe")
+        elif event and event.get("class") in (EVENT_QUOTA_EXHAUSTED, EVENT_RATE_LIMIT_SHORT):
+            duration = 1800 if event.get("class") == EVENT_QUOTA_EXHAUSTED else 120
+            quota_mod.record_limit(store, profile, time.time() + duration, scope="unknown")
+        else:
+            store.record(profile, "profile", "health-failed", source="probe")
+    except Exception:
+        pass
+
+
+def select_backup_cli(
+    candidates: list[dict[str, Any]],
+    self_cli_type: Optional[str],
+    logger: logging.Logger,
+    *,
+    selection_policy: str = "order",
+    quota_config_path: Optional[Path] = None,
+    quota_state_path: Optional[Path] = None,
+    exclude_ids: tuple[str, ...] | list[str] = (),
+    record_quota: bool = False,
+    task: str = "implement",
+    difficulty: str = "complex",
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """
+    选择第一个可用候选，排除原主控自身与已耗尽候选，结合 herdr-quota 状态与选择策略顺序降级。
+    - selection_policy="order"（默认）：保留手动 order 顺序，跳过 quota 状态为 cooling/exhausted 的候选，
+      将近期探活失败（unverified）排在健康/未知余额之后；未知余额可用且不虚构。
+    - selection_policy="quota"：优先按 herdr_quota.route() 的能力门槛、额度、优先级与权重排序。
+    返回 (candidate, commands)。
+    """
+    quota_mod, quota_cfg, quota_store, observations = _load_quota_context(quota_config_path, quota_state_path)
+    excluded_set = {str(x).lower() for x in exclude_ids if x}
+    now = time.time()
+
+    eligible: list[tuple[tuple[Any, ...], dict[str, Any], dict[str, Any], Optional[dict[str, Any]], str]] = []
+    quota_rank: dict[str, int] = {}
+    quota_reasons: dict[str, str] = {}
+    if selection_policy == "quota" and quota_mod and quota_cfg:
+        try:
+            routed = quota_mod.route(quota_cfg, observations, task, difficulty, now=now)
+            for idx, item in enumerate(routed.get("candidates", [])):
+                quota_rank[item["reference"]] = idx
+                quota_reasons[item["reference"]] = item.get("reason", "")
+        except Exception as exc:
+            logger.warning(f"[SELECT] herdr-quota 路由预演失败，回退手动顺序: {exc}")
+
+    for cand in sorted([c for c in candidates if c.get("enabled", True)], key=lambda c: c.get("order", 999)):
+        cid = str(cand.get("id", ""))
+        if cid.lower() in excluded_set:
+            logger.info(f"[SELECT] 跳过候选 [{cid}]（已在本次接管中耗尽或被排除）。")
+            continue
+        if cand.get("deprecated"):
+            rep = cand.get("replaced_by")
+            hint = f"（建议迁移至 {rep}）" if rep else ""
+            logger.warning(f"[SELECT] 跳过已下线/弃用候选 [{cid}]{hint}。")
+            continue
         if candidate_matches(cand, self_cli_type):
             logger.info(f"[SELECT] 跳过候选 [{cid}]（排除原主控自身，防自接替）。")
             continue
@@ -760,14 +931,46 @@ def select_backup_cli(candidates: list[dict[str, Any]], self_cli_type: Optional[
         if commands is None:
             logger.warning(f"[SELECT] 候选 [{cid}] model/档位无法映射，blocked（不静默降级）。")
             continue
+
+        matched_profile, qref = _match_quota_profile(quota_mod, quota_cfg, cand)
+        qstate = "unknown"
+        q_ready = None
+        if matched_profile and quota_mod:
+            qs = quota_mod.quota_state(matched_profile, quota_cfg, observations, now)
+            qstate = qs.get("state", "unknown")
+            q_ready = qs.get("ready_at")
+            if qstate in ("cooling", "exhausted"):
+                ready_str = f"，预计恢复时间戳={int(q_ready)}" if q_ready else ""
+                logger.info(f"[SELECT] 跳过候选 [{cid}]（herdr-quota 状态={qstate}{ready_str}）。")
+                continue
+
+        order_val = cand.get("order", 999)
+        if selection_policy == "quota" and qref and qref in quota_rank:
+            sort_key = (0, quota_rank[qref], order_val)
+            rationale = f"quota路由位次#{quota_rank[qref] + 1}; {quota_reasons.get(qref, f'state={qstate}')}"
+        elif selection_policy == "quota":
+            sort_key = (1, qstate == "unverified", order_val)
+            rationale = f"未入quota池，按手动order={order_val}兜底; quota_state={qstate}"
+        else:
+            sort_key = (qstate == "unverified", order_val)
+            rationale = f"手动order={order_val}; quota_state={qstate}（未知余额不虚构）"
+
+        eligible.append((sort_key, cand, commands, matched_profile, rationale))
+
+    for _, cand, commands, matched_profile, rationale in sorted(eligible, key=lambda x: x[0]):
+        cid = cand.get("id")
         logger.info(
             f"[SELECT] 探活候选 [{cid}] (cli={cand.get('cli')} model={cand.get('model')} "
-            f"provider={cand.get('provider')} reasoning={cand.get('reasoning')})..."
+            f"provider={cand.get('provider')} reasoning={cand.get('reasoning')}) | 理由: {rationale}..."
         )
-        if probe_cli_with_nonce(commands["binary"], commands["probe_args"], str(cid), logger=logger):
-            logger.info(f"[SELECT] 候选 [{cid}] 可用，选定为临时主控。")
+        ok = probe_cli_with_nonce(commands["binary"], commands["probe_args"], str(cid), logger=logger)
+        if record_quota or quota_state_path is not None:
+            _record_probe_outcome_to_quota(quota_mod, quota_store, matched_profile, ok, _LAST_PROBE_EVENT)
+        if ok:
+            logger.info(f"[SELECT] 候选 [{cid}] 可用，选定为临时主控（理由: {rationale}）。")
             return cand, commands
         logger.warning(f"[SELECT] 候选 [{cid}] 不可用，顺序降级到下一个...")
+
     logger.error("[SELECT] 所有可用候选均不可用，无法完成 failover 接替。")
     return None, None
 
@@ -957,7 +1160,7 @@ def build_handover_prompt(coordinator_pane_id: str, coordinator_cli_type: str, c
         "### 待完成的已登记任务\n"
         f"{task_summary}\n\n"
         "### 操作指南\n"
-        "1. 使用 herdr-watch 工具分配 agy 继续进行任务的开发\n"
+        "1. 使用 herdr-watch / herdr-quota 工具分配合适模型继续进行任务的开发\n"
         "2. 原主控额度恢复后，failover 系统会通知你交还\n"
         f"3. 交还时请先停止派发新任务，将进度摘要写入交接文件，再通过 herdr agent prompt 向原主控 [{coordinator_pane_id}] 发送完整进度摘要"
     )
@@ -1268,19 +1471,30 @@ def cmd_config(args: argparse.Namespace) -> int:
 
     # show
     cfg, source = load_candidate_config()
-    safe_print(f"候选配置 (source={source}, schema_version={cfg.get('schema_version')}):")
+    policy = cfg.get("selection_policy", "order")
+    quota_mod, quota_cfg, _, observations = _load_quota_context()
+    now = time.time()
+    safe_print(f"候选配置 (source={source}, schema_version={cfg.get('schema_version')}, selection_policy={policy}):")
     if getattr(args, "json", False):
         safe_print(json.dumps(cfg, indent=2, ensure_ascii=False))
         return 0
     ordered = sorted([c for c in cfg.get("candidates", [])], key=lambda c: c.get("order", 999))
-    safe_print(f"{'ID':<10} {'CLI':<12} {'MODEL':<30} {'PROVIDER':<12} {'REASON':<10} {'EN':<4} {'ORDER':<6} {'映射'}")
+    safe_print(f"{'ID':<12} {'CLI':<10} {'MODEL':<26} {'PROVIDER':<10} {'REASON':<8} {'EN':<4} {'ORDER':<5} {'QUOTA':<18} {'映射'}")
     for c in ordered:
         commands = build_candidate_commands(c)
-        mapped = "OK" if commands is not None else "BLOCKED"
+        if c.get("deprecated"):
+            rep = c.get("replaced_by")
+            mapped = f"DEPRECATED->{rep}" if rep else "DEPRECATED"
+        else:
+            mapped = "OK" if commands is not None else "BLOCKED"
+        qstate = "unknown"
+        matched_profile, _ = _match_quota_profile(quota_mod, quota_cfg, c)
+        if matched_profile and quota_mod:
+            qstate = quota_mod.quota_state(matched_profile, quota_cfg, observations, now).get("state", "unknown")
         safe_print(
-            f"{str(c.get('id','')):<10} {str(c.get('cli','')):<12} {str(c.get('model','')):<30} "
-            f"{str(c.get('provider') or '-')[:11]:<12} {str(c.get('reasoning') or '-')[:9]:<10} "
-            f"{'yes' if c.get('enabled', True) else 'no':<4} {str(c.get('order','')):<6} {mapped}"
+            f"{str(c.get('id','')):<12} {str(c.get('cli','')):<10} {str(c.get('model','')):<26} "
+            f"{str(c.get('provider') or '-')[:9]:<10} {str(c.get('reasoning') or '-')[:7]:<8} "
+            f"{'yes' if c.get('enabled', True) else 'no':<4} {str(c.get('order','')):<5} {qstate[:17]:<18} {mapped}"
         )
     return 0
 
@@ -1416,8 +1630,13 @@ def _run_failover_loop(args, herdr_cmd, final_coord, coord_pane_id, group, log_f
         "log_file": log_file,
         "backup_cli": None,
         "seen_events": [],
+        "exhausted_backups": [],
+        "backup_baselined": False,
         "messages": [],
         "candidates": cfg.get("candidates", []),
+        "selection_policy": getattr(args, "selection_policy", None) or cfg.get("selection_policy", "order"),
+        "quota_task": getattr(args, "quota_task", None) or cfg.get("quota_task", "implement"),
+        "quota_difficulty": getattr(args, "quota_difficulty", None) or cfg.get("quota_difficulty", "complex"),
         "config_source": cfg_source,
         "config_version": cfg.get("schema_version", SCHEMA_VERSION),
         "config_fingerprint": config_fingerprint(cfg),
@@ -1606,8 +1825,34 @@ def _run_failover_loop(args, herdr_cmd, final_coord, coord_pane_id, group, log_f
             backup_cli = state.get("backup_cli")
             if not backup_cli:
                 coord_cli_type = state.get("coordinator_cli_type") or infer_worker_cli_type(final_coord, group)
-                logger.warning("[FAILOVER_ACTIVE] 按配置顺序选择候选 CLI（排除原主控自身，失败顺序降级）...")
-                selected, commands = select_backup_cli(state.get("candidates", []), coord_cli_type, logger)
+                policy = state.get("selection_policy", "order")
+                exclude_ids = tuple(state.get("exhausted_backups", []))
+                quota_cfg_path = getattr(args, "quota_config", None)
+                quota_st_path = getattr(args, "quota_state", None)
+                logger.warning(f"[FAILOVER_ACTIVE] 按策略 ({policy}) 选择候选 CLI（排除原主控自身，失败顺序降级）...")
+                try:
+                    sig = inspect.signature(select_backup_cli)
+                    supports_kwargs = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "selection_policy"
+                        for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    supports_kwargs = False
+                if supports_kwargs and (policy != "order" or exclude_ids or quota_cfg_path or quota_st_path):
+                    selected, commands = select_backup_cli(
+                        state.get("candidates", []),
+                        coord_cli_type,
+                        logger,
+                        selection_policy=policy,
+                        quota_config_path=quota_cfg_path,
+                        quota_state_path=quota_st_path,
+                        exclude_ids=exclude_ids,
+                        record_quota=True,
+                        task=state.get("quota_task", "implement"),
+                        difficulty=state.get("quota_difficulty", "complex"),
+                    )
+                else:
+                    selected, commands = select_backup_cli(state.get("candidates", []), coord_cli_type, logger)
                 if selected is None or commands is None:
                     state["detail"] = "所有候选均不可用，等待下一周期重试"
                     state["result_message"] = "候选 CLI 全部不可用，failover 接替暂未完成"
@@ -1680,6 +1925,7 @@ def _run_failover_loop(args, herdr_cmd, final_coord, coord_pane_id, group, log_f
                 state["result_message"] = f"已拉起临时主控 {selected['id']}@{pane_id}"
                 state["detail"] = f"临时主控 {selected['id']}@{pane_id} 已接管，进入恢复探活阶段"
                 state["status"] = "recovery_detected"
+                state["backup_baselined"] = False
                 state["next_probe_time"] = time.time() + args.probe_interval
                 state["probe_count"] = 0
                 save_failover_state(state)
@@ -1694,6 +1940,49 @@ def _run_failover_loop(args, herdr_cmd, final_coord, coord_pane_id, group, log_f
         # RECOVERY_DETECTED
         # ----------------------------------------------------------------------
         if state.get("status") == "recovery_detected":
+            backup_cli_info = state.get("backup_cli") or {}
+            backup_pane = backup_cli_info.get("pane_id")
+            if backup_pane and backup_pane != final_coord:
+                b_output = read_agent_output(herdr_cmd, backup_pane, lines=50)
+                b_event = classify_event(b_output)
+                b_identity = f"{backup_pane}|{backup_cli_info.get('cli', 'generic')}|{group}"
+                if not state.get("backup_baselined"):
+                    if b_event and b_event["class"] == EVENT_QUOTA_EXHAUSTED:
+                        mark_event_seen(state, event_fingerprint(b_identity, b_event["class"], b_event["reason"]))
+                    state["backup_baselined"] = True
+                elif b_event and b_event["class"] == EVENT_QUOTA_EXHAUSTED:
+                    b_fp = event_fingerprint(b_identity, b_event["class"], b_event["reason"])
+                    if is_new_event(state, b_fp):
+                        mark_event_seen(state, b_fp)
+                        if has_unfinished_work(group, herdr_cmd):
+                            logger.warning(
+                                f"[RECOVERY_DETECTED] 临时主控 [{backup_cli_info.get('name')}] 额度耗尽 ({b_event['reason']})，"
+                                "且存在已登记任务，记录冷却并切换下一个候选..."
+                            )
+                            quota_mod, quota_cfg, quota_store, _ = _load_quota_context(
+                                getattr(args, "quota_config", None), getattr(args, "quota_state", None),
+                            )
+                            matched_prof, _ = _match_quota_profile(
+                                quota_mod, quota_cfg, {"id": backup_cli_info.get("name"), **backup_cli_info},
+                            )
+                            if quota_mod and quota_store and matched_prof:
+                                try:
+                                    quota_mod.record_limit(quota_store, matched_prof, time.time() + 1800, scope="unknown")
+                                except Exception:
+                                    pass
+                            exhausted = list(state.get("exhausted_backups", []))
+                            if backup_cli_info.get("name"):
+                                exhausted.append(str(backup_cli_info["name"]))
+                            state["exhausted_backups"] = exhausted
+                            state["backup_cli"] = None
+                            state["status"] = "failover_active"
+                            state["detail"] = f"临时主控 [{backup_cli_info.get('name')}] 额度耗尽，切换替代候选"
+                            save_failover_state(state)
+                            continue
+                        logger.info(
+                            f"[RECOVERY_DETECTED] 临时主控 [{backup_cli_info.get('name')}] 额度耗尽，但无已登记未完成任务，不切换。"
+                        )
+
             now = time.time()
             next_probe = state.get("next_probe_time", 0)
             if now < next_probe:
@@ -1905,6 +2194,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--coordinator-reasoning", help="显式注册原主控 reasoning 档位（如 high），未知档位 blocked")
     p_start.add_argument("--service-fault-window", type=int, default=600, help="429/503 持续故障判定窗口秒数 (默认 600 秒)")
     p_start.add_argument("--service-fault-probes", type=int, default=3, help="429/503 持续故障判定所需失败探针次数 (默认 3 次)")
+    p_start.add_argument("--selection-policy", choices=["order", "quota"], help="候选选择策略（order 手动顺序兼容 / quota 能力与额度路由）")
+    p_start.add_argument("--quota-config", type=Path, help="herdr-quota 配置文件路径")
+    p_start.add_argument("--quota-state", type=Path, help="herdr-quota SQLite 状态库路径")
+    p_start.add_argument("--quota-task", help="quota 路由任务类型（默认 implement）")
+    p_start.add_argument("--quota-difficulty", choices=["light", "standard", "complex"], help="quota 路由任务难度（默认 complex）")
     p_start.add_argument("-d", "--daemon", "--background", action="store_true", help="以后台守护进程模式静默运行")
     p_start.add_argument("--force", action="store_true", help="强制覆盖已有的 failover 守护实例")
     p_start.add_argument("--log-file", help="自定义日志输出文件（默认按分组隔离自动存放）")

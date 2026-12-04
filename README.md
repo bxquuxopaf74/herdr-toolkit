@@ -140,6 +140,22 @@ herdr-watch --coordinator "main" --worker "<worker_name>" --worktree "$PWD" --da
 
 完整说明见 [使用手册](docs/herdr-failover-manual.md)。cc-switch 云同步包包含独立运行脚本、配置模板和手册；其他 Windows 主机仍需安装 Python、Herdr 与对应 CLI，并配置自身凭据。当前验收为 mock 集成与可重定位测试，未声称真实跨 Windows 主机自动接管已实测。
 
+## 模型额度与任务路由（herdr-quota）
+
+`herdr-quota` 按任务难度、能力、工具和权限筛选模型，再结合冷却、优先级和权重分配任务。中转模型可以在余额未知时参与路由。同优先级下，有已知余量且快刷新的候选优先。Windows 和 WSL/Linux 可通过现有安装脚本安装。
+
+运行 `bin/herdr-quota web` 可打开本地配置服务，在浏览器中编辑模型和试算派发。 [配置步骤](docs/herdr-quota.md#在浏览器里配置)
+
+```bash
+herdr-quota status
+herdr-quota diagnose
+herdr-quota rank --task implement
+herdr-quota route --dry-run --task implement --difficulty standard --task-id issue-42 --require-tool git
+herdr-watch start --coordinator "$HERDR_PANE_ID" --worker worker-1 --quota-model agy:gemini-4-hydrogen-medium@medium --daemon
+```
+
+将 [配置模板](core/quota_config.template.json) 复制到 `~/.ai-cli/quota_config.json` 后可调整模型分工和额度池。命令会读取本机额度记录，Watch 可把绑定模型的限流和探活结果写入同一状态库。 [使用说明](docs/herdr-quota.md)
+
 ## 🗑️ 卸载
 
 ### Windows 卸载

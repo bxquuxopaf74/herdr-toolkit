@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>模型调度配置 · Herdr Quota</title>
+  <link rel="stylesheet" href="/quota_web.css">
+  <script src="/quota_web.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell top-inner">
+      <a class="brand" href="/" aria-label="Herdr Quota 首页"><span class="mark" aria-hidden="true">↳</span>Herdr Quota</a>
+      <div class="top-actions">
+        <span id="save-status" role="status">正在读取配置</span>
+        <button id="save" class="primary" type="button" disabled>保存配置</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="intro" aria-labelledby="title">
+      <h1 id="title">模型调度配置</h1>
+      <p>给模型定档，按任务难度、优先级和权重派发。中转模型余额未知时也能参与选模。</p>
+      <ol class="steps">
+        <li><span>1</span><div><strong>添加模型</strong><small>选择 CLI，填写实际模型 ID</small></div></li>
+        <li><span>2</span><div><strong>设置分工</strong><small>选能力档位，再设优先级和权重</small></div></li>
+        <li><span>3</span><div><strong>预演并保存</strong><small>查看路由结果，写入本机配置</small></div></li>
+      </ol>
+    </section>
+
+    <p id="message" class="message" role="alert" hidden></p>
+
+    <div class="layout">
+      <aside class="panel inventory" aria-labelledby="models-title">
+        <div class="panel-heading"><h2 id="models-title">模型列表</h2><span id="model-count" class="count"></span></div>
+        <div id="models" class="model-list"></div>
+        <button id="add" class="add" type="button" disabled><span aria-hidden="true">+</span> 添加模型</button>
+      </aside>
+
+      <section class="panel editor" id="editor" aria-labelledby="editor-title">
+        <div class="panel-heading"><h2 id="editor-title">模型设置</h2><label class="check"><input id="enabled" type="checkbox" form="model-form" data-key="enabled">启用</label></div>
+        <form id="model-form">
+          <div class="fields">
+            <label>CLI <select id="cli" data-key="cli" required></select></label>
+            <label>模型 ID <input id="model" data-key="model" list="catalog" placeholder="glm-5.3" required></label>
+            <label>服务商 <input id="provider" data-key="provider" placeholder="Pi 可填 bailian"></label>
+            <label>推理档位 <select id="reasoning" data-key="reasoning"></select></label>
+          </div>
+          <datalist id="catalog"></datalist>
+
+          <div class="subheading"><h3>任务能力</h3><label class="check"><input id="override" type="checkbox">手动定档</label></div>
+          <p class="hint">1 轻量，2 常规，3 复杂。开启手动定档后可按实测调整。</p>
+          <div id="capabilities" class="capabilities"></div>
+
+          <div class="subheading"><h3>派发偏好</h3></div>
+          <div class="fields">
+            <label>优先级 <input id="priority" data-key="priority" type="number" min="0" max="10000" required><small>数字越小越优先</small></label>
+            <label>权重 <input id="weight" data-key="weight" type="number" min="1" max="10000" required><small>同优先级下，7 和 3 约分到 70% 和 30% 的任务</small></label>
+          </div>
+
+          <details>
+            <summary>账号、工具与额度池</summary>
+            <div class="fields advanced">
+              <label>账号标签 <input id="account" data-key="account" required><small>用于区分本机登录，填标签即可</small></label>
+              <label>共享额度池 <select id="pool" data-key="pool"></select></label>
+              <label>工具 <input id="tools" data-key="tools" placeholder="shell, git"></label>
+              <label>权限 <input id="permissions" data-key="permissions" placeholder="workspace-read"></label>
+            </div>
+          </details>
+          <button type="button" class="danger" id="remove">移除模型</button>
+        </form>
+      </section>
+
+      <section class="panel preview" aria-labelledby="preview-title">
+        <div class="panel-heading"><h2 id="preview-title">派发预演</h2></div>
+        <p class="hint">使用当前页面配置试算，可在保存前查看结果。</p>
+        <form id="preview-form">
+          <label>任务类型 <select id="task" name="task"></select></label>
+          <label>任务难度
+            <select name="difficulty"><option value="light">轻量</option><option value="standard" selected>常规</option><option value="complex">复杂</option></select>
+          </label>
+          <label>任务编号 <input name="task_id" placeholder="例如 issue-42"><small>填写编号后按权重分配，重试沿用原编号</small></label>
+          <button class="outline" id="run-preview" disabled>试算选模</button>
+        </form>
+        <div id="preview-result" class="preview-result" aria-live="polite" hidden></div>
+      </section>
+    </div>
+
+    <footer><span>配置文件</span><code id="config-path">~/.ai-cli/quota_config.json</code><button id="reload" class="text-button" type="button">重新读取</button></footer>
+  </main>
+</body>
+</html>

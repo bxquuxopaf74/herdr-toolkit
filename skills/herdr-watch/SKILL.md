@@ -168,6 +168,8 @@ herdr-watch --coordinator "$HERDR_PANE_ID" --worker "<worker_name>" \
 
 针对 Codex（Sub2API/中转）、Agy (Antigravity)、Cby (CodeBuddy)、Gemini CLI、Pi 等各类客户端，当遇到模型限流（429）、配额耗尽或任务因额度不足停滞时，看门狗内置了**多 CLI 通用旁路心跳探针引擎**：
 
+派发时使用 `herdr-quota` 的模型配置，可以为 Watch 增加 `--quota-model <CLI:provider/model@档位>`。Watch 使用该配置的账号标签、模型和推理档位探活，并将观测写入本机额度库。探活成功后等待 Herdr 确认 Worker 已接单，模糊送达时保留监听，避免重复发送。
+
 1. **保留 Worker 进程与终端 Memory（不杀会话）**：
    - 遇到限流或配额耗尽报错时，不强制杀死 Worker 终端，保留当前会话历史和工具状态；
    - 自动推断客户端类型（`codex` / `agy` / `cby` / `gemini` / `pi` / `claude`），将看门狗标记为 `[PROBING]` 状态。

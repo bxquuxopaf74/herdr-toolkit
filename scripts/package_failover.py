@@ -2,7 +2,7 @@
 """
 Herdr Failover 打包脚本（单源一致性保障）。
 
-将唯一源码（core/herdr_failover.py + core/herdr_watch.py）复制为可重定位运行时到
+将唯一源码（core/ 中的运行时与配置模板）复制为可重定位运行时到
 skills/herdr-failover/scripts/ 下，使 cc-switch 云同步到其他主机后，Skill 可脱离本机
 仓库与固定路径独立运行。
 
@@ -29,20 +29,27 @@ ROOT = Path(__file__).resolve().parent.parent
 CORE = ROOT / "core"
 SKILL_DIR = ROOT / "skills" / "herdr-failover"
 SCRIPTS_DIR = SKILL_DIR / "scripts"
+WATCH_COPY = ROOT / "skills" / "herdr-watch" / "scripts" / "herdr_watch.py"
 
 # 单源 -> 副本映射
 COPIES: dict[str, str] = {
     "herdr_failover.py": "herdr_failover.py",
     "herdr_watch.py": "herdr_watch.py",
+    "herdr_quota.py": "herdr_quota.py",
+    "herdr_quota_web.py": "herdr_quota_web.py",
+    "quota_web.html": "quota_web.html",
+    "quota_web.css": "quota_web.css",
+    "quota_web.js": "quota_web.js",
+    "quota_config.template.json": "quota_config.template.json",
     "failover_config.template.json": "failover_config.template.json",
 }
 
 # 可重定位启动器（源码直接维护，打包脚本校验存在）
-LAUNCHERS = ["herdr-failover", "herdr-failover.cmd"]
+LAUNCHERS = ["herdr-failover", "herdr-failover.cmd", "herdr-quota", "herdr-quota.cmd"]
 
 # 明确允许存在于 skills 同步包中的文件/目录（除此之外一律视为可能泄露的敏感文件）
 ALLOWED_TOP_LEVEL = {"SKILL.md", "agents", "scripts", "references"}
-ALLOWED_SCRIPTS = {"herdr_failover.py", "herdr_watch.py", "herdr-failover", "herdr-failover.cmd", "failover_config.template.json"}
+ALLOWED_SCRIPTS = set(COPIES.values()) | set(LAUNCHERS)
 ALLOWED_REFERENCES = {"manual.md"}
 
 
@@ -82,6 +89,8 @@ def generate() -> None:
             sys.exit(1)
         shutil.copyfile(src, dst)
         print(f"[COPY] {src_name} -> skills/herdr-failover/scripts/{dst_name}")
+    if not WATCH_COPY.is_file() or sha256(WATCH_COPY) != sha256(CORE / "herdr_watch.py"):
+        shutil.copyfile(CORE / "herdr_watch.py", WATCH_COPY)
 
 
 def check() -> int:
@@ -99,6 +108,9 @@ def check() -> int:
             continue
         if sha256(src) != sha256(dst):
             errors.append(f"副本与源码不一致: {dst_name}")
+
+    if not WATCH_COPY.is_file() or sha256(CORE / "herdr_watch.py") != sha256(WATCH_COPY):
+        errors.append("skills/herdr-watch 的运行时副本与源码不一致")
 
     # 2. 启动器存在
     for launcher in LAUNCHERS:

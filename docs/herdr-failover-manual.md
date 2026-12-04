@@ -54,12 +54,14 @@ cd herdr-toolkit\scripts && .\install.ps1
 cd <cc-switch-skills>\herdr-failover\scripts
 .\herdr-failover.cmd --help
 .\herdr-failover.cmd config show
+.\herdr-quota.cmd route --dry-run --task implement --difficulty standard
 ```
 
 ```bash
 # WSL / Linux
 cd <skills>/herdr-failover/scripts
 ./herdr-failover --help
+./herdr-quota route --dry-run --task implement --difficulty standard
 ```
 
 启动器通过 `%~dp0` / `BASH_SOURCE` 自定位，**不依赖** `C:\Users\20636`、`/home/ubuntu`、Y 盘或本机 PATH 包装器。
@@ -111,26 +113,28 @@ herdr-failover start --coordinator "$HERDR_PANE_ID" \
 
 ---
 
-## 5. 候选配置（四级，版本化 schema）
+## 5. 候选配置（版本化 schema 与 Quota 路由兼容）
 
-候选字段：`id/cli/model/provider/reasoning/enabled/order`。默认顺序：
+候选字段：`id/aliases/cli/model/provider/reasoning/enabled/order/deprecated/replaced_by/quota_profile`。默认顺序（Agy 带档位模型名不传 `--effort`）：
 
-| 顺序 | id | cli | model | reasoning |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | codex | codex | gpt-6.1-sol | high |
-| 2 | cby | codebuddy | deepseek-v4-pro | high |
-| 3 | pi | pi | claude-opus-4-6-thinking | high |
-| 4 | agy | agy | gemini-3.8-flash | high |
+| 顺序 | id | cli | model | reasoning | 说明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | codex | codex | gpt-6.2-sol | high | OpenAI 官方模型；本地服务商可用性暂定 |
+| 2 | agy | agy | gemini-4-carbon-high | high | Agy 带档位模型名（不传 `--effort`） |
+| 3 | agy-neon | agy | gemini-4-neon-high | high | Agy 带档位模型名（不传 `--effort`） |
+| 4 | cby | codebuddy | deepseek-v4-pro | high | DeepSeek-V4-Pro-0813 官方支持 |
+| 5 | pi | pi | claude-opus-4-6-thinking | high | Pi 兼容兜底 |
 
 ```bash
-herdr-failover config show        # 查看生效候选 + 映射（OK/BLOCKED）
+herdr-failover config show        # 查看生效候选 + quota 状态 + 映射（OK/BLOCKED/DEPRECATED）
 herdr-failover config validate    # 校验本机用户配置
+herdr-failover start --coordinator "$HERDR_PANE_ID" --selection-policy quota --execute --daemon
 ```
 
 - 默认模板：`skills/herdr-failover/scripts/failover_config.template.json`（随包分发）。
-- 本机用户配置：`~/.ai-cli/failover_config.json`（与模板分离，可编辑快速升级；**不写凭据**）。
+- 本机用户配置：`~/.ai-cli/failover_config.json`（与模板分离，可编辑快速升级；**不写凭据**；保留旧 schema 与手动 `order` 兼容）。
 - **升级**：编辑用户配置后，守护在 monitoring 安全点自动重载并记录 `schema_version`；运行中的候选绑定快照不被改动，交还中不热切换。
-- 未知 cli / model / 档位一律 `BLOCKED`，不静默降级；候选选择排除原主控自身，失败后顺序降级。
+- 未知 cli / model / 档位或 Agy 带档位矛盾一律 `BLOCKED`，不静默降级；候选选择排除原主控自身、已下线模型与已知冷却/耗尽模型，失败后顺序降级。
 
 ---
 

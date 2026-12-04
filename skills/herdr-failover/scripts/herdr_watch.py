@@ -22,8 +22,10 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -257,8 +259,13 @@ def resolve_herdr_cmd() -> list[str]:
     return ["herdr"]
 
 
-def get_agent_info(herdr_cmd: list[str], target: str) -> dict[str, Any]:
+def get_agent_info(herdr_cmd: list[str], target: str, timeout: float = 10.0, deadline: Optional[float] = None) -> dict[str, Any]:
     """获取指定 Agent 的实时状态与信息"""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"status": "unknown", "raw": "deadline expired", "data": {}}
+        timeout = min(timeout, max(0.001, remaining))
     try:
         proc = subprocess.run(
             [*herdr_cmd, "agent", "get", target],
@@ -266,6 +273,7 @@ def get_agent_info(herdr_cmd: list[str], target: str) -> dict[str, Any]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=timeout,
         )
     except Exception as exc:
         return {"status": "unknown", "raw": str(exc), "data": {}}
@@ -348,8 +356,13 @@ def is_pane_id_format(target: Optional[str]) -> bool:
     return bool(re.match(r"^(?:w[a-zA-Z0-9]+:)?p[a-zA-Z0-9]+$", target.strip()))
 
 
-def get_pane_info(herdr_cmd: list[str], pane_id: str) -> dict[str, Any]:
+def get_pane_info(herdr_cmd: list[str], pane_id: str, timeout: float = 10.0, deadline: Optional[float] = None) -> dict[str, Any]:
     """获取指定 Pane 的实时信息"""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {}
+        timeout = min(timeout, max(0.001, remaining))
     try:
         proc = subprocess.run(
             [*herdr_cmd, "pane", "get", pane_id],
@@ -357,6 +370,7 @@ def get_pane_info(herdr_cmd: list[str], pane_id: str) -> dict[str, Any]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=timeout,
         )
         if proc.returncode == 0 and proc.stdout:
             data = json.loads(proc.stdout)
@@ -366,8 +380,13 @@ def get_pane_info(herdr_cmd: list[str], pane_id: str) -> dict[str, Any]:
     return {}
 
 
-def get_all_herdr_panes(herdr_cmd: list[str]) -> list[dict[str, Any]]:
+def get_all_herdr_panes(herdr_cmd: list[str], timeout: float = 10.0, deadline: Optional[float] = None) -> list[dict[str, Any]]:
     """查询 Herdr 实例中管理的所有 Pane 列表"""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return []
+        timeout = min(timeout, max(0.001, remaining))
     try:
         proc = subprocess.run(
             [*herdr_cmd, "pane", "list"],
@@ -375,6 +394,7 @@ def get_all_herdr_panes(herdr_cmd: list[str]) -> list[dict[str, Any]]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=timeout,
         )
         if proc.returncode == 0 and proc.stdout:
             data = json.loads(proc.stdout)
@@ -388,6 +408,7 @@ def resolve_coordinator_target(
     herdr_cmd: list[str],
     coordinator: str,
     logger: Optional[logging.Logger] = None,
+    deadline: Optional[float] = None,
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """
     解析并校验 Coordinator 目标，返回 (resolved_target, resolved_pane_id, error_message)。
@@ -396,14 +417,17 @@ def resolve_coordinator_target(
     if not coordinator or not coordinator.strip():
         return None, None, "未指定 Coordinator 参数"
 
+    if deadline is not None and time.monotonic() >= deadline:
+        return None, None, "解析目标前 deadline 已耗尽"
+
     coord = coordinator.strip()
 
     # 1. 若已经是标准 pane_id 格式（如 w0:p8, p8）
     if is_pane_id_format(coord):
-        pane_data = get_pane_info(herdr_cmd, coord)
+        pane_data = get_pane_info(herdr_cmd, coord, deadline=deadline)
         if pane_data:
             return coord, coord, None
-        panes = get_all_herdr_panes(herdr_cmd)
+        panes = get_all_herdr_panes(herdr_cmd, deadline=deadline)
         if panes:
             for p in panes:
                 if p.get("pane_id") == coord:
@@ -412,17 +436,17 @@ def resolve_coordinator_target(
         return coord, coord, None
 
     # 2. 尝试作为 agent name 查询
-    info = get_agent_info(herdr_cmd, coord)
+    info = get_agent_info(herdr_cmd, coord, deadline=deadline)
     agent_data = info.get("data", {})
     if agent_data and agent_data.get("pane_id"):
         return coord, agent_data.get("pane_id"), None
 
-    agents = get_all_herdr_agents(herdr_cmd)
+    agents = get_all_herdr_agents(herdr_cmd, deadline=deadline)
     for a in agents:
         if a.get("name") == coord and a.get("pane_id"):
             return coord, a.get("pane_id"), None
 
-    panes = get_all_herdr_panes(herdr_cmd)
+    panes = get_all_herdr_panes(herdr_cmd, deadline=deadline)
     for p in panes:
         if (p.get("label") == coord or p.get("name") == coord) and p.get("pane_id"):
             return coord, p.get("pane_id"), None
@@ -468,6 +492,85 @@ def resolve_coordinator_target(
 # 会产生重复消息，必须视为送达成功。
 _DELIVERED_DESPITE_ERROR_CODES = frozenset({"agent_prompt_stalled", "timeout"})
 
+# 投递与执行状态常量
+DELIVERY_STATUS_CONFIRMED_WORKING = "confirmed_working"          # 已独立核验证实处于 working / 执行中
+DELIVERY_STATUS_DELIVERED_DRAFT = "delivered_draft"              # 文本已送达输入框草稿，尚未执行
+DELIVERY_STATUS_DELIVERED_QUEUED = "delivered_queued"            # 消息已进入目标排队队列
+DELIVERY_STATUS_DELIVERED_UNCONFIRMED = "delivered_unconfirmed"  # 文本已送达，但未能独立确认执行状态
+DELIVERY_STATUS_UNKNOWN_ACCEPTANCE = "unknown_acceptance"        # 传输/Prompt超时，接受性不明，严格禁止重发全文
+DELIVERY_STATUS_FAILED = "failed"                                # 投递失败 (无法连接/发送异常等)
+
+
+class DeliveryReceipt:
+    """结构化投递与执行回执 (Delivery and Execution Receipt)。
+    能够清晰区分 delivery (已送达输入层) 与 execution (独立核验确认处于 working)。
+    支持布尔向后兼容 (bool(receipt))，使旧调用处无缝兼容。
+    """
+
+    def __init__(
+        self,
+        target: str,
+        pane_id: Optional[str],
+        status: str,
+        delivery_state: str,
+        execution_state: str,
+        confirmed: bool,
+        delivered: bool,
+        key_injected: Optional[str] = None,
+        key_inject_count: int = 0,
+        err_code: Optional[str] = None,
+        detail: str = "",
+        timestamp_utc: str = "",
+        key_attempted: Optional[str] = None,
+        key_succeeded: bool = False,
+    ):
+        self.target = target
+        self.pane_id = pane_id
+        self.status = status
+        self.delivery_state = delivery_state
+        self.execution_state = execution_state
+        self.confirmed = confirmed
+        self.delivered = delivered
+        self.key_injected = key_injected
+        self.key_inject_count = key_inject_count
+        self.err_code = err_code
+        self.detail = detail
+        self.timestamp_utc = timestamp_utc or datetime.now(timezone.utc).isoformat()
+        self.key_attempted = key_attempted
+        self.key_succeeded = key_succeeded
+
+    def __bool__(self) -> bool:
+        # 向后兼容：已送达或接受性不明（禁止重发）且非确定失败即为 True，防止调用端误判未送达而盲目重复发送全文
+        if self.status == DELIVERY_STATUS_FAILED:
+            return False
+        return bool(self.delivered or self.delivery_state in ("delivered", "unknown") or self.status == DELIVERY_STATUS_UNKNOWN_ACCEPTANCE)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "pane_id": self.pane_id,
+            "status": self.status,
+            "delivery_state": self.delivery_state,
+            "execution_state": self.execution_state,
+            "confirmed": self.confirmed,
+            "delivered": self.delivered,
+            "key_attempted": self.key_attempted,
+            "key_injected": self.key_injected,
+            "key_inject_count": self.key_inject_count,
+            "key_succeeded": self.key_succeeded,
+            "err_code": self.err_code,
+            "detail": self.detail,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"DeliveryReceipt(target={self.target!r}, status={self.status!r}, "
+            f"confirmed={self.confirmed}, delivered={self.delivered}, "
+            f"keys={self.key_inject_count}, key_attempted={self.key_attempted!r}, "
+            f"key_succeeded={self.key_succeeded})"
+        )
+
 
 def _prompt_error_code(proc: subprocess.CompletedProcess) -> str | None:
     """从 `herdr agent prompt` 输出中提取结构化错误码；无法解析返回 None。
@@ -493,141 +596,1177 @@ def _prompt_error_code(proc: subprocess.CompletedProcess) -> str | None:
     return None
 
 
+def read_agent_output(herdr_cmd: list[str], target: str, lines: int = 40, timeout: float = 10.0, deadline: Optional[float] = None) -> str:
+    """读取目标 Agent 的终端屏幕文本（多源自适应），支持 JSON 结构解包与进程超时保护"""
+    for src in ("recent-unwrapped", "recent", "visible", "detection"):
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            call_timeout = min(timeout, max(0.001, remaining))
+        else:
+            call_timeout = timeout
+        try:
+            proc = subprocess.run(
+                [*herdr_cmd, "agent", "read", target, "--source", src, "--lines", str(lines)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=call_timeout,
+            )
+            if proc.returncode == 0 and proc.stdout and proc.stdout.strip():
+                raw = proc.stdout.strip()
+                try:
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        res = data.get("result")
+                        if isinstance(res, dict):
+                            for k in ("text", "output", "screen", "content"):
+                                if res.get(k):
+                                    return str(res[k]).strip()
+                        for k in ("text", "output", "screen", "content"):
+                            if data.get(k):
+                                return str(data[k]).strip()
+                except Exception:
+                    pass
+                return raw
+        except (subprocess.TimeoutExpired, OSError, Exception):
+            pass
+    return ""
+
+
+def send_agent_keys(herdr_cmd: list[str], target: str, keys: list[str], timeout: float = 10.0, deadline: Optional[float] = None) -> bool:
+    """向目标 Agent 发送按键模拟指令，具备严格的进程超时保护"""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        call_timeout = min(timeout, max(0.001, remaining))
+    else:
+        call_timeout = timeout
+    try:
+        proc = subprocess.run(
+            [*herdr_cmd, "agent", "send-keys", target, *keys],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=call_timeout,
+        )
+        return proc.returncode == 0
+    except (subprocess.TimeoutExpired, OSError, Exception):
+        return False
+
+
+def detect_agent_type(herdr_cmd: list[str], target: str, pane_id: Optional[str] = None, deadline: Optional[float] = None) -> str:
+    """识别目标 Agent 的底层 CLI 类型 (如 cby/codebuddy, agy/antigravity, codex, claude 等)"""
+    info = get_agent_info(herdr_cmd, target, deadline=deadline)
+    data = info.get("data", {})
+    raw_agent = str(data.get("agent") or data.get("kind") or "").lower()
+    if raw_agent:
+        if raw_agent in ("cby", "codebuddy", "cby2"):
+            return "cby"
+        if raw_agent in ("agy", "antigravity", "gemini"):
+            return "agy"
+        if raw_agent in ("cxd", "codex"):
+            return "codex"
+        if raw_agent in ("claude", "cmy"):
+            return "claude"
+        return raw_agent
+
+    name = str(data.get("name") or target or "").lower()
+    if name.startswith(("cby", "codebuddy")):
+        return "cby"
+    if name.startswith(("agy", "antigravity")):
+        return "agy"
+    if name.startswith(("cxd", "codex")):
+        return "codex"
+    if name.startswith(("claude", "cmy")):
+        return "claude"
+
+    if pane_id:
+        pane_data = get_pane_info(herdr_cmd, pane_id)
+        p_agent = str(pane_data.get("agent") or pane_data.get("kind") or "").lower()
+        if p_agent in ("cby", "codebuddy", "cby2"):
+            return "cby"
+        if p_agent in ("agy", "antigravity"):
+            return "agy"
+        if p_agent in ("cxd", "codex"):
+            return "codex"
+        if p_agent in ("claude", "cmy"):
+            return "claude"
+        if p_agent:
+            return p_agent
+
+    return "unknown"
+
+
+def check_has_background_jobs(output_text: str) -> bool:
+    """检查目标 Agent 终端屏幕上是否显示有正在运行的后台任务。
+    若有后台任务运行，严禁强打断，严禁向终端盲目注入按键！
+    """
+    if not output_text:
+        return False
+    text_lower = output_text.lower()
+    patterns = [
+        r"is running as a background task",
+        r"running as a background task",
+        r"task id\s+[\"'][^\"']+[\"']\s+is running",
+        r"task id\s+[\"'][^\"']+[\"']\s+running",
+        r"background task id",
+        r"background job[s]? running",
+        r"\[run\]\s+.*\|\s+.*\|\s+ctx\s+",
+        r"tool is running as a background task",
+        r"tasklogs are available at:",
+    ]
+    return any(re.search(p, text_lower) for p in patterns)
+
+
+def detect_draft_presence(output_text: str, message: str) -> bool:
+    """精确确认本次消息文本是否仍在目标 Agent 的终端输入框中 (草稿未提交状态)。
+    规则：
+    1. 必须本次完整规范化文本或稳定唯一ID与当前输入槽位精确绑定；
+    2. 历史消息、已提交回显、同前缀异任务、当前空输入框、未知均判定为 False，绝不补键；
+    3. 若屏幕处于生成、思考或执行中，判定为 False。
+    """
+    if not output_text or not message:
+        return False
+
+    norm_msg = " ".join(message.strip().split())
+    if not norm_msg:
+        return False
+
+    raw_lines = [l.strip() for l in output_text.splitlines() if l.strip()]
+    if not raw_lines:
+        return False
+
+    # 检查整体屏幕末尾是否处于活跃执行/生成状态
+    tail_lines = raw_lines[-5:]
+    tail_lower = " ".join(tail_lines).lower()
+    if any(k in tail_lower for k in ("thinking...", "generating...", "running...", "processing...")):
+        return False
+
+    # 提取屏幕最底部活跃输入区的草稿文本
+    # 查找输入提示符（如 '>', '>>', '❯', '>>>', '?' 等开头的行）
+    prompt_indices = [
+        i for i, line in enumerate(raw_lines)
+        if re.match(r"^(?:>|❯|>>>|\?|│|\$|:)\s*", line)
+    ]
+
+    if not prompt_indices:
+        # 没有明确 prompt 符号，检查最后一行是否就是该草稿
+        last_line = raw_lines[-1]
+        norm_last = " ".join(last_line.split())
+        return norm_last == norm_msg
+
+    last_prompt_idx = prompt_indices[-1]
+    subsequent_lines = raw_lines[last_prompt_idx + 1:]
+    if subsequent_lines:
+        # 如果后续行包含明确的助手回复或已完成标识，说明该 prompt 是历史遗留回显，而非草稿
+        sub_text_lower = " ".join(subsequent_lines).lower()
+        if any(h in sub_text_lower for h in ("assistant:", "ai:", "finished", "completed", "done", "error:", "tool")):
+            return False
+
+    # 提取 prompt 后的文本内容
+    first_prompt_line = raw_lines[last_prompt_idx]
+    cleaned_first = re.sub(r"^(?:>|❯|>>>|\?|│|\$|:)\s*", "", first_prompt_line).strip()
+
+    candidate_parts = []
+    if cleaned_first:
+        candidate_parts.append(cleaned_first)
+    for line in subsequent_lines:
+        candidate_parts.append(re.sub(r"^│\s*", "", line).strip())
+
+    draft_content = " ".join(" ".join(candidate_parts).split())
+    if not draft_content:
+        # 输入区为空（例如仅有 '> '）
+        return False
+
+    # 必须精确全量匹配规范化后的 message
+    return draft_content == norm_msg
+
+
+def _clean_queue_line(line: str) -> str:
+    cleaned = re.sub(r"^[│┌┐└┘├┤─━║╔╗╚╝╠╣═|\s*]+", "", line)
+    cleaned = re.sub(r"[│┌┐└┘├┤─━║╔╗╚╝╠╣═|\s*]+$", "", cleaned)
+    cleaned = re.sub(r"(?i)^.*?\bqueue(?:d)?\b(?:\s*\[\d+\])?\s*[:：]?\s*", "", cleaned)
+    cleaned = re.sub(r"(?i)\bpress\s+alt[+-]m\b.*$", "", cleaned)
+    cleaned = re.sub(r"(?i)\balt[+-]m\b.*$", "", cleaned)
+    return cleaned.strip()
+
+
+def _extract_delivery_id(text: str) -> list[str]:
+    """提取真正本次投递的显式唯一 ID (如 delivery_id: xxx, dispatch_id: xxx, [delivery-xxx] 等)。
+    严格排除 session UUID、pane、通用任务编号 (task/ft/fx/tool 等)、revision 等。
+    完整匹配整个 ID 标识串（包含数字、字母、连字符和下划线）。
+    """
+    ids: list[str] = []
+    # 显式 delivery_id: xxx / dispatch_id: xxx / delivery-id: xxx
+    for m in re.finditer(r"(?i)\b(?:delivery[_-]id|dispatch[_-]id)\s*[:=]\s*([a-zA-Z0-9_-]+)", text):
+        val = m.group(1).strip()
+        if val:
+            ids.append(val.lower())
+    # 显式 [delivery-xxx] / [dispatch-xxx]
+    for m in re.finditer(r"(?i)\[(?:delivery|dispatch)[_-]([a-zA-Z0-9_-]+)\]", text):
+        val = m.group(1).strip()
+        if val:
+            ids.append(val.lower())
+    return list(dict.fromkeys(ids))
+
+
+def detect_agy_queued_with_alt_m(output_text: str, message: Optional[str] = None) -> bool:
+    """针对 Agy 检查是否确切属于本消息的当前活动 queued 状态且显式提示 alt+m 快捷键。
+    规则：
+    1. 严禁在有后台任务运行时触发；
+    2. 必须显式包含 queued 与 alt+m 提示；
+    3. alt+m 必须属于当前活动槽位，其后若已出现 assistant 回复、completed/finished/done/error
+       或空提示符等历史回显，绝不判定为当前活动队列；
+    4. 必须本次 message 完整规范化文本或真正本次投递显式唯一 ID 与当前活动 queued 槽位确证绑定；
+       严禁以 session UUID、pane、通用任务编号、旧 revision 或任意子串当前缀模糊匹配；
+       识别不足不确定绝不补键。
+    """
+    if not output_text:
+        return False
+
+    if check_has_background_jobs(output_text):
+        return False
+
+    text_lower = output_text.lower()
+    has_queued = "queued" in text_lower or "queue" in text_lower
+    has_alt_m = "alt+m" in text_lower or "alt-m" in text_lower
+    if not (has_queued and has_alt_m):
+        return False
+
+    # 若未提供 message，信息不足无法确证是否属于本消息，绝不补键
+    if not message or not message.strip():
+        return False
+
+    lines = [l.strip() for l in output_text.splitlines() if l.strip()]
+    if not lines:
+        return False
+
+    alt_indices = [i for i, l in enumerate(lines) if "alt+m" in l.lower() or "alt-m" in l.lower()]
+    if not alt_indices:
+        return False
+    alt_idx = alt_indices[-1]
+
+    # 核验 alt_idx 之后的行：如果其后已存在完成标识、助手回复或空输入提示符，说明属于历史残留 queue
+    subsequent_lines = lines[alt_idx + 1:]
+    if subsequent_lines:
+        sub_text_lower = " ".join(subsequent_lines).lower()
+        if any(h in sub_text_lower for h in ("assistant:", "ai:", "finished", "completed", "done", "error:", "tool")):
+            return False
+        for l in subsequent_lines:
+            if re.match(r"^(?:>|❯|>>>|\?|│|\$|:)\s*$", l.strip()):
+                return False
+
+    # 从 alt_idx 向上寻找当前活动 queue 块的起始位置
+    queue_start_idx = -1
+    for i in range(alt_idx, max(-1, alt_idx - 15), -1):
+        line = lines[i]
+        line_lower = line.lower()
+        if any(sep in line_lower for sep in ("assistant:", "ai:", "finished", "completed", "done", "error:")):
+            if i < alt_idx:
+                break
+        if re.search(r"(?i)\bqueue(?:d)?\b", line):
+            queue_start_idx = i
+            break
+
+    if queue_start_idx == -1:
+        return False
+
+    queue_lines = lines[queue_start_idx:alt_idx + 1]
+    content_parts: list[str] = []
+    for l in queue_lines:
+        c = _clean_queue_line(l)
+        if c:
+            content_parts.append(c)
+
+    norm_queued = " ".join(" ".join(content_parts).split())
+    if not norm_queued:
+        return False
+
+    norm_msg = " ".join(message.strip().split())
+
+    # 1. 规范化全文精确匹配当前 queue 槽位内容
+    if norm_queued == norm_msg:
+        return True
+
+    # 2. 显式投递唯一 ID 绑定：
+    # 消息端与队列端均必须显式提取到本次投递 ID，且两个集合必须存在完整等价的 ID（交集非空）。
+    # 若两端均有显式 ID 但交集为空，或消息端带有显式 ID 但队列端无匹配 ID，严禁回退至裸词或前缀子串匹配！
+    msg_delivery_ids = _extract_delivery_id(message)
+    queued_delivery_ids = _extract_delivery_id(norm_queued)
+    if msg_delivery_ids and queued_delivery_ids:
+        if set(msg_delivery_ids) & set(queued_delivery_ids):
+            return True
+        return False
+    if msg_delivery_ids and not queued_delivery_ids:
+        return False
+
+    # 3. 槽位包含完整规范化消息（且必须非空，仅在未指定显式 delivery_id 时作为无 ID 消息的备选匹配）
+    if norm_msg and norm_msg in norm_queued:
+        return True
+
+    # 其余情况（包含多行同首行异任务、同任务异 revision、共享 session UUID、前缀相撞等）一律判定为 False
+    return False
+
+
+def is_agent_working(
+    herdr_cmd: list[str],
+    target: str,
+    pane_id: Optional[str] = None,
+    output_text: Optional[str] = None,
+    timeout: float = 10.0,
+    deadline: Optional[float] = None,
+) -> bool:
+    """多源自适应核验 Agent 是否处于真实 working 状态"""
+    info = get_agent_info(herdr_cmd, target, timeout=timeout, deadline=deadline)
+    status = info.get("status")
+    if status == "working":
+        return True
+
+    if pane_id:
+        p_info = get_pane_info(herdr_cmd, pane_id, timeout=timeout, deadline=deadline)
+        if p_info and p_info.get("agent_status") == "working":
+            return True
+
+    # 如果 CLI 状态明确为空闲或完成 (idle/done)，绝不凭历史屏幕文字翻转为 working！
+    if status in ("idle", "done"):
+        return False
+
+    if output_text:
+        # 仅检查活动底部末尾区域，严禁将历史滚动条中的思考回显误判为当前活跃
+        lines = [l.strip() for l in output_text.splitlines() if l.strip()]
+        tail_text = " ".join(lines[-3:]).lower()
+        if any(w in tail_text for w in ("thinking...", "generating...", "working...", "running command", "running tool")):
+            return True
+
+    return False
+
+
+def deliver_and_confirm(
+    herdr_cmd: list[str],
+    target: str,
+    message: str,
+    logger: Optional[logging.Logger] = None,
+    pane_id: Optional[str] = None,
+    allow_key_assist: bool = True,
+    verify_window_seconds: float = 1.0,
+    prompt_timeout_ms: int = 30000,
+    deadline: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
+    attempt_state: Optional[dict[str, Any]] = None,
+) -> DeliveryReceipt:
+    """
+    核心投递与独立执行确认引擎 (Delivery and Execution Confirmation Engine)。
+
+    职责划分：
+    1. 严格区分 delivery（送达输入层）与 execution（真正进入 working 执行）。
+    2. 发送前已 working 或已有后台任务运行：
+       - 不将既有状态假定为本消息执行确认，只标为 delivered_queued；
+       - 严格保持禁止按键注入。
+    3. 补键安全原则：
+       - cby: 仅在精确确认本次文本在草稿输入框且非 working 时补一次 Enter，严格禁止二次补键；
+       - agy: 仅在确切本消息 queued 且显式提示 alt+m 时最多补一次 alt+m，绝不盲目按 Enter；
+       - 识别不足、相同前缀异任务或历史回显：绝对不补键；
+       - 相同投递生命周期/attempt内最多允许一次补键（key_inject_count <= 1），attempt状态去重而不做全局永远去重；
+       - 补键后仍须独立核验是否新进入 working，绝不凭补键返回码 0 当成功；超时或失败不得记为成功。
+    4. 超时与异常边界：
+       - 全调用链均受统一共享 monotonic deadline 与 Python 进程级 timeout 约束，捕获 TimeoutExpired/OSError；
+       - prompt 调用在 Python 层超时属于接受性不明，返回结构化未确认回执 (unknown_acceptance, delivery_state=unknown, delivered=False)，严格禁止 fallback 重发整段全文。
+    """
+    log = logger or logging.getLogger("herdr_delivery")
+    start_ts = datetime.now(timezone.utc).isoformat()
+
+    if deadline is None and max_wait_seconds is not None:
+        deadline = time.monotonic() + max(0.0, float(max_wait_seconds))
+
+    if attempt_state is None:
+        attempt_state = {}
+
+    if deadline is not None and time.monotonic() >= deadline:
+        return DeliveryReceipt(
+            target=target,
+            pane_id=pane_id,
+            status=DELIVERY_STATUS_FAILED,
+            delivery_state="failed",
+            execution_state="unknown",
+            confirmed=False,
+            delivered=False,
+            err_code="deadline_expired",
+            detail="投递前总预算时间已耗尽 (deadline expired)",
+            timestamp_utc=start_ts,
+        )
+
+    agent_type = detect_agent_type(herdr_cmd, target, pane_id, deadline=deadline)
+
+    # 1. 检查目标初始状态与后台任务（带进程超时与deadline约束）
+    init_screen = read_agent_output(herdr_cmd, target, lines=25, timeout=10.0, deadline=deadline)
+    has_bg_jobs = check_has_background_jobs(init_screen)
+    init_info = get_agent_info(herdr_cmd, target, timeout=10.0, deadline=deadline)
+    init_status = init_info.get("status")
+    if init_status in ("unknown", None) and pane_id:
+        p_info = get_pane_info(herdr_cmd, pane_id, timeout=10.0, deadline=deadline)
+        if p_info:
+            init_status = p_info.get("agent_status") or init_status
+    init_working = (init_status == "working")
+
+    if init_working or has_bg_jobs:
+        log.info(f"目标 [{target}] 初始已处于忙碌/后台任务运行状态 (working={init_working}, bg_jobs={has_bg_jobs})，以排队/非阻塞语义注入...")
+
+    # 2. 发起主通道 Prompt 注入（受共享 deadline 约束）
+    prompt_timeout_sec = max(2.0, prompt_timeout_ms / 1000.0)
+    nominal_timeout = prompt_timeout_sec + 5.0
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return DeliveryReceipt(
+                target=target,
+                pane_id=pane_id,
+                status=DELIVERY_STATUS_FAILED,
+                delivery_state="failed",
+                execution_state="unknown",
+                confirmed=False,
+                delivered=False,
+                err_code="deadline_expired",
+                detail="Prompt注入前总预算时间已耗尽 (deadline expired)",
+                timestamp_utc=start_ts,
+            )
+        call_timeout = min(nominal_timeout, max(0.001, rem))
+    else:
+        call_timeout = nominal_timeout
+
+    try:
+        proc = subprocess.run(
+            [
+                *herdr_cmd,
+                "agent",
+                "prompt",
+                target,
+                message,
+                "--wait",
+                "--until",
+                "working",
+                "--timeout",
+                str(prompt_timeout_ms),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=call_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        log.warning(f"Prompt 主通道调用在 Python 进程层超时 (TimeoutExpired)，文本接受性不明，标为未确认并严格禁止重发全文。")
+        return DeliveryReceipt(
+            target=target,
+            pane_id=pane_id,
+            status=DELIVERY_STATUS_UNKNOWN_ACCEPTANCE,
+            delivery_state="unknown",
+            execution_state="unconfirmed",
+            confirmed=False,
+            delivered=False,
+            err_code="timeout",
+            detail="Prompt调用Python层进程超时，接受性不明，标为未确认并严格禁止重发全文",
+            timestamp_utc=start_ts,
+        )
+    except OSError as exc:
+        log.error(f"Prompt 主通道进程调用失败 (OSError): {exc}")
+        return DeliveryReceipt(
+            target=target,
+            pane_id=pane_id,
+            status=DELIVERY_STATUS_FAILED,
+            delivery_state="failed",
+            execution_state="unknown",
+            confirmed=False,
+            delivered=False,
+            err_code="os_error",
+            detail=f"Prompt进程调用失败: {exc}",
+            timestamp_utc=start_ts,
+        )
+
+    is_code0 = (proc.returncode == 0)
+    if is_code0:
+        try:
+            out_json = json.loads(proc.stdout)
+            if isinstance(out_json, dict) and (out_json.get("error") or out_json.get("success") is False):
+                is_code0 = False
+        except Exception:
+            pass
+
+    err_code = _prompt_error_code(proc)
+    delivered = False
+    delivery_state = "undelivered"
+
+    if is_code0:
+        delivered = True
+        delivery_state = "delivered"
+
+        # TD1: 发送前已 working 或已有后台任务运行，同状态不能假定为本消息 confirmed 执行
+        if init_working or has_bg_jobs:
+            log.info(f"目标 [{target}] 初始已处于忙碌/后台任务运行状态，Prompt 已成功排队投递，但不能将既有忙碌视为本消息执行。")
+            return DeliveryReceipt(
+                target=target,
+                pane_id=pane_id,
+                status=DELIVERY_STATUS_DELIVERED_QUEUED,
+                delivery_state="delivered",
+                execution_state="queued",
+                confirmed=False,
+                delivered=True,
+                key_injected=None,
+                key_inject_count=0,
+                detail="目标初始已在working/后台任务状态，Prompt已排队投递，不能作为本消息确认执行",
+                timestamp_utc=start_ts,
+            )
+
+        # 初始为空闲状态，核验是否新进入 working 状态
+        sleep_sec = min(verify_window_seconds, 0.5)
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return DeliveryReceipt(
+                    target=target,
+                    pane_id=pane_id,
+                    status=DELIVERY_STATUS_DELIVERED_UNCONFIRMED,
+                    delivery_state="delivered",
+                    execution_state="unconfirmed",
+                    confirmed=False,
+                    delivered=True,
+                    err_code="deadline_expired",
+                    detail="Prompt注入成功，但确认窗口等待前deadline已耗尽",
+                    timestamp_utc=start_ts,
+                )
+            time.sleep(min(sleep_sec, max(0.0, rem)))
+        else:
+            time.sleep(sleep_sec)
+
+        check_screen = read_agent_output(herdr_cmd, target, lines=25, timeout=10.0, deadline=deadline)
+
+        # 若屏幕显示后台任务，标为 delivered_queued，严禁按键注入
+        if check_has_background_jobs(check_screen):
+            log.info(f"Prompt 注入后屏幕检测到后台任务，保持排队，标为 delivered_queued，严禁按键注入。")
+            return DeliveryReceipt(
+                target=target,
+                pane_id=pane_id,
+                status=DELIVERY_STATUS_DELIVERED_QUEUED,
+                delivery_state="delivered",
+                execution_state="queued",
+                confirmed=False,
+                delivered=True,
+                detail="Prompt注入后检测到后台任务，保持排队且严禁按键注入",
+                timestamp_utc=start_ts,
+            )
+
+        curr_info = get_agent_info(herdr_cmd, target, timeout=10.0, deadline=deadline)
+        curr_status = curr_info.get("status")
+        if curr_status in ("unknown", None) and pane_id:
+            p_inf = get_pane_info(herdr_cmd, pane_id, timeout=10.0, deadline=deadline)
+            if p_inf:
+                curr_status = p_inf.get("agent_status") or curr_status
+
+        if curr_status == "working":
+            log.info(f"Prompt 注入成功且经独立核验证实 [{target}] 已从空闲转入 working 状态！")
+            return DeliveryReceipt(
+                target=target,
+                pane_id=pane_id,
+                status=DELIVERY_STATUS_CONFIRMED_WORKING,
+                delivery_state="delivered",
+                execution_state="working",
+                confirmed=True,
+                delivered=True,
+                detail="Prompt注入成功且独立验证已进入working",
+                timestamp_utc=start_ts,
+            )
+        else:
+            log.warning(f"Prompt 注入返回 code 0，但独立验证 [{target}] 尚未进入 working (状态: {curr_status})，转入草稿/排队核验...")
+    elif err_code in _DELIVERED_DESPITE_ERROR_CODES:
+        delivered = True
+        delivery_state = "delivered"
+        log.info(f"Prompt 已投递至 [{target}]（错误码: {err_code}），文本已接收，绝不重复发送全文，转入执行状态独立核查...")
+    else:
+        err_msg = proc.stderr.strip() or proc.stdout.strip()
+        log.warning(f"Prompt 主通道注入失败 (code={proc.returncode}, {err_msg})，尝试 Pane 级稳健回退...")
+        if deadline is not None and time.monotonic() >= deadline:
+            log.warning("Deadline 已到期，跳过 Pane 级回退")
+        elif pane_id:
+            rem_timeout = 10.0
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    rem_timeout = 0
+                else:
+                    rem_timeout = min(10.0, rem)
+            if rem_timeout > 0:
+                try:
+                    r1 = subprocess.run(
+                        [*herdr_cmd, "pane", "send-text", pane_id, message],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=rem_timeout,
+                    )
+                    if r1.returncode == 0:
+                        delivered = True
+                        delivery_state = "delivered"
+                        log.info(f"Pane 级 send-text 文本写入成功 (Pane: {pane_id})，转入独立确认与受控单次回车...")
+                    else:
+                        log.error(f"Pane 级 send-text 失败: code={r1.returncode}")
+                except Exception as e:
+                    log.error(f"Pane 级发送异常: {e}")
+        else:
+            log.error(f"无法确定目标 [{target}] 的 pane_id，无法执行 Pane 级回退")
+
+    if not delivered:
+        return DeliveryReceipt(
+            target=target,
+            pane_id=pane_id,
+            status=DELIVERY_STATUS_FAILED,
+            delivery_state="failed",
+            execution_state="unknown",
+            confirmed=False,
+            delivered=False,
+            err_code=err_code or str(proc.returncode),
+            detail=f"主通道与Pane回退均未能将文本送达: code={proc.returncode}",
+            timestamp_utc=start_ts,
+        )
+
+    # 3. 此时文本已送达 (delivered == True)，进行屏幕分析与受控补键核查
+    if deadline is not None and time.monotonic() >= deadline:
+        return DeliveryReceipt(
+            target=target,
+            pane_id=pane_id,
+            status=DELIVERY_STATUS_DELIVERED_UNCONFIRMED,
+            delivery_state="delivered",
+            execution_state="unconfirmed",
+            confirmed=False,
+            delivered=True,
+            err_code="deadline_expired",
+            detail="文本已送达，但独立验证前deadline已耗尽",
+            timestamp_utc=start_ts,
+        )
+
+    screen = read_agent_output(herdr_cmd, target, lines=30, timeout=10.0, deadline=deadline)
+
+    # 3.1 核心逻辑 TD1：检查后台任务或已在 working
+    if check_has_background_jobs(screen) or has_bg_jobs:
+        log.info(f"目标 [{target}] 屏幕显示有后台任务正在运行，保持排队，严禁强打断或按键注入。")
+        return DeliveryReceipt(
+            target=target,
+            pane_id=pane_id,
+            status=DELIVERY_STATUS_DELIVERED_QUEUED,
+            delivery_state="delivered",
+            execution_state="queued",
+            confirmed=False,
+            delivered=True,
+            detail="目标屏幕检测到后台任务正在运行，已安全排队且严禁按键注入",
+            timestamp_utc=start_ts,
+        )
+
+    curr_info = get_agent_info(herdr_cmd, target, timeout=10.0, deadline=deadline)
+    curr_status = curr_info.get("status")
+    if curr_status in ("unknown", None) and pane_id:
+        p_inf = get_pane_info(herdr_cmd, pane_id, timeout=10.0, deadline=deadline)
+        if p_inf:
+            curr_status = p_inf.get("agent_status") or curr_status
+
+    if curr_status == "working":
+        if init_working:
+            log.info(f"目标 [{target}] 发送前已处于 working 状态，发送后同状态不能证明本消息 confirmed 执行，标为 delivered_queued。")
+            return DeliveryReceipt(
+                target=target,
+                pane_id=pane_id,
+                status=DELIVERY_STATUS_DELIVERED_QUEUED,
+                delivery_state="delivered",
+                execution_state="queued",
+                confirmed=False,
+                delivered=True,
+                detail="发送前已处于working状态，发送后同状态不能证明本消息confirmed执行",
+                timestamp_utc=start_ts,
+            )
+        else:
+            log.info(f"经状态核验，目标 [{target}] 已从空闲转入 working 状态！")
+            return DeliveryReceipt(
+                target=target,
+                pane_id=pane_id,
+                status=DELIVERY_STATUS_CONFIRMED_WORKING,
+                delivery_state="delivered",
+                execution_state="working",
+                confirmed=True,
+                delivered=True,
+                detail="状态独立核验证实已处于working",
+                timestamp_utc=start_ts,
+            )
+
+    # 3.2 尚未 working 且允许补键辅助（严格限定单次生命周期最多一次按键，且初始非 busy）
+    key_attempted: Optional[str] = None
+    key_injected: Optional[str] = None
+    key_inject_count = 0
+    key_succeeded = False
+
+    already_attempted_key = attempt_state.get("key_attempt_count", 0) >= 1
+
+    if allow_key_assist and not already_attempted_key and not init_working and not has_bg_jobs:
+        if deadline is not None and time.monotonic() >= deadline:
+            pass
+        elif agent_type in ("cby", "codebuddy") or "cby" in target.lower():
+            # A. 针对 cby / cby2：只在精确确认草稿且无后台任务时仅补一次 Enter
+            is_draft = detect_draft_presence(screen, message)
+            if is_draft:
+                key_attempted = "Enter"
+                attempt_state["key_attempt_count"] = attempt_state.get("key_attempt_count", 0) + 1
+                attempt_state["last_key_attempted"] = key_attempted
+                log.info(f"检测到 CodeBuddy [{target}] 文本仍在草稿输入框且未处于 working，仅补发一次 Enter...")
+                send_ok = send_agent_keys(herdr_cmd, target, ["Enter"], timeout=10.0, deadline=deadline)
+
+                if send_ok:
+                    key_injected = "Enter"
+                    key_inject_count = 1
+                    key_succeeded = True
+                    attempt_state["last_key_succeeded"] = True
+
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem > 0:
+                            time.sleep(min(verify_window_seconds, rem))
+                    else:
+                        time.sleep(verify_window_seconds)
+
+                    post_screen = read_agent_output(herdr_cmd, target, lines=25, timeout=10.0, deadline=deadline)
+                    post_info = get_agent_info(herdr_cmd, target, timeout=10.0, deadline=deadline)
+                    post_status = post_info.get("status")
+                    if post_status in ("unknown", None) and pane_id:
+                        p_inf = get_pane_info(herdr_cmd, pane_id, timeout=10.0, deadline=deadline)
+                        if p_inf:
+                            post_status = p_inf.get("agent_status") or post_status
+
+                    if post_status == "working" and not check_has_background_jobs(post_screen):
+                        log.info(f"CodeBuddy [{target}] 补发一次 Enter 后成功进入 working 状态！")
+                        return DeliveryReceipt(
+                            target=target,
+                            pane_id=pane_id,
+                            status=DELIVERY_STATUS_CONFIRMED_WORKING,
+                            delivery_state="delivered",
+                            execution_state="working",
+                            confirmed=True,
+                            delivered=True,
+                            key_attempted=key_attempted,
+                            key_injected=key_injected,
+                            key_inject_count=key_inject_count,
+                            key_succeeded=key_succeeded,
+                            detail="检测到cby草稿输入，补发一次Enter后成功进入working",
+                            timestamp_utc=start_ts,
+                        )
+                    else:
+                        log.warning(f"CodeBuddy [{target}] 补发一次 Enter 后仍未进入 working，严格禁止二次补键，标为 draft_unconfirmed。")
+                        return DeliveryReceipt(
+                            target=target,
+                            pane_id=pane_id,
+                            status=DELIVERY_STATUS_DELIVERED_DRAFT,
+                            delivery_state="delivered",
+                            execution_state="draft",
+                            confirmed=False,
+                            delivered=True,
+                            key_attempted=key_attempted,
+                            key_injected=key_injected,
+                            key_inject_count=key_inject_count,
+                            key_succeeded=key_succeeded,
+                            detail="已补发一次Enter但未能在窗口内翻转working，已禁止二次补键",
+                            timestamp_utc=start_ts,
+                        )
+                else:
+                    key_injected = None
+                    key_inject_count = 0
+                    key_succeeded = False
+                    attempt_state["last_key_succeeded"] = False
+                    log.error(f"CodeBuddy [{target}] 补发 Enter 失败/异常，标为 draft_unconfirmed。")
+                    return DeliveryReceipt(
+                        target=target,
+                        pane_id=pane_id,
+                        status=DELIVERY_STATUS_DELIVERED_DRAFT,
+                        delivery_state="delivered",
+                        execution_state="draft",
+                        confirmed=False,
+                        delivered=True,
+                        key_attempted=key_attempted,
+                        key_injected=None,
+                        key_inject_count=0,
+                        key_succeeded=False,
+                        detail="补发Enter调用失败，未进入working",
+                        timestamp_utc=start_ts,
+                    )
+            else:
+                log.info(f"目标 [{target}] 未能在屏幕精确匹配草稿特征，不盲目补发 Enter。")
+
+        # B. 针对 Agy：只在确切本消息 queued 且显式 alt+m 提示时最多补一次
+        elif agent_type in ("agy", "antigravity") or "agy" in target.lower():
+            has_queued_alt_m = detect_agy_queued_with_alt_m(screen, message)
+            if has_queued_alt_m:
+                key_attempted = "alt+m"
+                attempt_state["key_attempt_count"] = attempt_state.get("key_attempt_count", 0) + 1
+                attempt_state["last_key_attempted"] = key_attempted
+                log.info(f"检测到 Agy [{target}] 处于本消息 queued 状态且显式提示 alt+m，最多补发一次 alt+m...")
+                send_ok = send_agent_keys(herdr_cmd, target, ["alt+m"], timeout=10.0, deadline=deadline)
+
+                if send_ok:
+                    key_injected = "alt+m"
+                    key_inject_count = 1
+                    key_succeeded = True
+                    attempt_state["last_key_succeeded"] = True
+
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem > 0:
+                            time.sleep(min(verify_window_seconds, rem))
+                    else:
+                        time.sleep(verify_window_seconds)
+
+                    post_screen = read_agent_output(herdr_cmd, target, lines=25, timeout=10.0, deadline=deadline)
+                    post_info = get_agent_info(herdr_cmd, target, timeout=10.0, deadline=deadline)
+                    post_status = post_info.get("status")
+                    if post_status in ("unknown", None) and pane_id:
+                        p_inf = get_pane_info(herdr_cmd, pane_id, timeout=10.0, deadline=deadline)
+                        if p_inf:
+                            post_status = p_inf.get("agent_status") or post_status
+
+                    if post_status == "working" and not check_has_background_jobs(post_screen):
+                        log.info(f"Agy [{target}] 补发一次 alt+m 后成功进入 working 状态！")
+                        return DeliveryReceipt(
+                            target=target,
+                            pane_id=pane_id,
+                            status=DELIVERY_STATUS_CONFIRMED_WORKING,
+                            delivery_state="delivered",
+                            execution_state="working",
+                            confirmed=True,
+                            delivered=True,
+                            key_attempted=key_attempted,
+                            key_injected=key_injected,
+                            key_inject_count=key_inject_count,
+                            key_succeeded=key_succeeded,
+                            detail="检测到Agy queued及alt+m提示，补发一次alt+m后成功进入working",
+                            timestamp_utc=start_ts,
+                        )
+                    else:
+                        log.warning(f"Agy [{target}] 补发一次 alt+m 后仍未进入 working，不盲目按Enter，标为 queued_unconfirmed。")
+                        return DeliveryReceipt(
+                            target=target,
+                            pane_id=pane_id,
+                            status=DELIVERY_STATUS_DELIVERED_QUEUED,
+                            delivery_state="delivered",
+                            execution_state="queued",
+                            confirmed=False,
+                            delivered=True,
+                            key_attempted=key_attempted,
+                            key_injected=key_injected,
+                            key_inject_count=key_inject_count,
+                            key_succeeded=key_succeeded,
+                            detail="检测到Agy queued，已补发一次alt+m但仍未翻转working，已禁止后续补键",
+                            timestamp_utc=start_ts,
+                        )
+                else:
+                    key_injected = None
+                    key_inject_count = 0
+                    key_succeeded = False
+                    attempt_state["last_key_succeeded"] = False
+                    log.error(f"Agy [{target}] 补发 alt+m 失败/异常，标为 queued_unconfirmed。")
+                    return DeliveryReceipt(
+                        target=target,
+                        pane_id=pane_id,
+                        status=DELIVERY_STATUS_DELIVERED_QUEUED,
+                        delivery_state="delivered",
+                        execution_state="queued",
+                        confirmed=False,
+                        delivered=True,
+                        key_attempted=key_attempted,
+                        key_injected=None,
+                        key_inject_count=0,
+                        key_succeeded=False,
+                        detail="补发alt+m调用失败，未进入working",
+                        timestamp_utc=start_ts,
+                    )
+            else:
+                log.info(f"Agy [{target}] 未确切匹配本消息 queued 状态或未显式提示 alt+m，绝不盲目补键。")
+
+    # 3.4 未满足补键条件，或无需/不可靠识别：标为未确认，不盲补键
+    log.warning(f"文本已送达 [{target}]，但独立验证未观测到 working 且不满足安全补键条件，标为 unconfirmed 并记录回执。")
+    return DeliveryReceipt(
+        target=target,
+        pane_id=pane_id,
+        status=DELIVERY_STATUS_DELIVERED_UNCONFIRMED,
+        delivery_state="delivered",
+        execution_state="unconfirmed",
+        confirmed=False,
+        delivered=True,
+        key_attempted=key_attempted,
+        key_injected=key_injected,
+        key_inject_count=key_inject_count,
+        key_succeeded=key_succeeded,
+        err_code=err_code,
+        detail="文本已投递但未能独立确认执行状态，保持未确认并不盲目补键",
+        timestamp_utc=start_ts,
+    )
+
+
+_NOTIFICATION_HISTORY: dict[tuple[str, str], DeliveryReceipt] = {}
+_LAST_NOTIFICATION_RECEIPT: Optional[DeliveryReceipt] = None
+
+
+def get_last_notification_receipt() -> Optional[DeliveryReceipt]:
+    """获取最近一次通知投递的 DeliveryReceipt 实例"""
+    return _LAST_NOTIFICATION_RECEIPT
+
+
+def reset_notification_history() -> None:
+    """仅供测试隔离重置通知历史缓存"""
+    global _NOTIFICATION_HISTORY, _LAST_NOTIFICATION_RECEIPT
+    _NOTIFICATION_HISTORY.clear()
+    _LAST_NOTIFICATION_RECEIPT = None
+
+
+def clear_notification_history(
+    target: Optional[str] = None,
+    event_id: Optional[str] = None,
+    norm_msg: Optional[str] = None,
+) -> None:
+    """定向清理指定目标或事件维度的通知历史，避免全局粗暴清空影响其他监工/任务"""
+    global _NOTIFICATION_HISTORY
+    if target is None and event_id is None and norm_msg is None:
+        _NOTIFICATION_HISTORY.clear()
+        return
+
+    keys_to_del = []
+    for (coord_k, msg_k) in list(_NOTIFICATION_HISTORY.keys()):
+        matched = True
+        if target and coord_k != target:
+            matched = False
+        if norm_msg and msg_k != norm_msg:
+            matched = False
+        if event_id and not (msg_k == event_id or event_id in msg_k):
+            matched = False
+        if matched:
+            keys_to_del.append((coord_k, msg_k))
+
+    for k in keys_to_del:
+        _NOTIFICATION_HISTORY.pop(k, None)
+
+
+def update_task_notification_state(
+    task_state: dict[str, Any],
+    notified: bool,
+    receipt: Optional[DeliveryReceipt] = None,
+) -> None:
+    """根据投递回执精确更新任务字典的通知状态，严格区分 delivered, unknown 与 failed。
+    如果是 unknown_acceptance，且本次通知未判为明确失败，保留 unknown 状态，
+    严禁降为 failed 导致无谓重发，也严禁标 delivered=True 虚报送达。
+    若本次调用明确未尝试或返回 False，必须标记为 failed。
+    """
+    if receipt is None:
+        receipt = get_last_notification_receipt()
+
+    if notified and receipt and (receipt.status == DELIVERY_STATUS_UNKNOWN_ACCEPTANCE or receipt.delivery_state == "unknown"):
+        task_state["notification_delivered"] = False
+        task_state["notification_status"] = "unknown"
+        task_state["delivery_state"] = "unknown"
+    elif notified:
+        task_state["notification_delivered"] = True
+        task_state["notification_status"] = "delivered"
+        task_state["delivery_state"] = "delivered"
+    else:
+        task_state["notification_delivered"] = False
+        task_state["notification_status"] = "failed"
+        task_state["delivery_state"] = "failed"
+
+
 def notify_coordinator(
     herdr_cmd: list[str],
     coordinator: str,
     message: str,
     logger: logging.Logger,
-    max_wait_seconds: int = 300,
+    max_wait_seconds: float = 300.0,
 ) -> bool:
-    """当 Coordinator 空闲时，向其注入 Prompt 进行唤醒，失败时回退到 Pane 级按键注入"""
+    """当 Coordinator 空闲时，向其注入 Prompt 进行唤醒，失败时回退到 Pane 级按键注入。
+    使用 deliver_and_confirm 实施精准投递与独立执行验证。
+    全流程受统一共享 monotonic deadline 约束。
+    支持未知接受度（unknown_acceptance）状态追踪，防止同一通知事件重复发送全文。
+    """
+    global _LAST_NOTIFICATION_RECEIPT
     logger.info(f"等待 Coordinator [{coordinator}] 进入就绪状态以便唤醒...")
-    start_time = time.time()
+    start_mono = time.monotonic()
+    budget = max(0.0, float(max_wait_seconds))
+    deadline = start_mono + budget
 
-    target, pane_id, resolve_err = resolve_coordinator_target(herdr_cmd, coordinator, logger=logger)
+    if budget <= 0.0 or time.monotonic() >= deadline:
+        logger.warning(f"notify_coordinator 预算已耗尽或<=0 (budget={budget}s)，停止执行")
+        _LAST_NOTIFICATION_RECEIPT = DeliveryReceipt(
+            target=coordinator,
+            pane_id=None,
+            status=DELIVERY_STATUS_FAILED,
+            delivery_state="failed",
+            execution_state="not_attempted",
+            confirmed=False,
+            delivered=False,
+            err_code="zero_budget" if budget <= 0.0 else "budget_exhausted",
+            detail=f"notify_coordinator 预算已耗尽或<=0 (budget={budget}s)，停止执行",
+        )
+        return False
+
+    norm_msg = " ".join(message.strip().split())
+    event_key = (coordinator, norm_msg)
+
+    # 检查同一次通知事件的历史投递状态：若此前已处于 unknown_acceptance 或 delivered，
+    # 严格禁止再次重复执行全文 Prompt，防止重复唤醒轰炸。
+    if event_key in _NOTIFICATION_HISTORY:
+        cached = _NOTIFICATION_HISTORY[event_key]
+        if cached.status == DELIVERY_STATUS_UNKNOWN_ACCEPTANCE or cached.delivery_state == "unknown" or cached.delivered:
+            logger.warning(
+                f"检测到对 Coordinator [{coordinator}] 的同一次通知事件此前已处于 {cached.status} 状态，"
+                f"为防止重复唤醒，抑制本次全文 Prompt 重发并保持状态。"
+            )
+            _LAST_NOTIFICATION_RECEIPT = cached
+            return True
+
+    target, pane_id, resolve_err = resolve_coordinator_target(herdr_cmd, coordinator, logger=logger, deadline=deadline)
     if resolve_err and not pane_id:
         if is_pane_id_format(coordinator):
             target = coordinator
             pane_id = coordinator
         else:
             logger.error(f"Coordinator 解析失败: {resolve_err}")
+            _LAST_NOTIFICATION_RECEIPT = DeliveryReceipt(
+                target=coordinator,
+                pane_id=None,
+                status=DELIVERY_STATUS_FAILED,
+                delivery_state="failed",
+                execution_state="not_attempted",
+                confirmed=False,
+                delivered=False,
+                err_code="resolve_failed",
+                detail=f"Coordinator 解析失败: {resolve_err}",
+            )
             return False
 
     prompt_target = target or coordinator
+    target_event_key = (prompt_target, norm_msg)
+    if target_event_key in _NOTIFICATION_HISTORY:
+        cached = _NOTIFICATION_HISTORY[target_event_key]
+        if cached.status == DELIVERY_STATUS_UNKNOWN_ACCEPTANCE or cached.delivery_state == "unknown" or cached.delivered:
+            logger.warning(
+                f"检测到对 Coordinator [{prompt_target}] 的同一次通知事件此前已处于 {cached.status} 状态，"
+                f"抑制本次全文 Prompt 重发。"
+            )
+            _LAST_NOTIFICATION_RECEIPT = cached
+            return True
 
-    while time.time() - start_time < max_wait_seconds:
-        info = get_agent_info(herdr_cmd, prompt_target)
+    attempt_state: dict[str, Any] = {}
+
+    while time.monotonic() < deadline:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+
+        info = get_agent_info(herdr_cmd, prompt_target, timeout=min(10.0, rem), deadline=deadline)
         status = info.get("status")
         if status in ("unknown", None) and pane_id:
-            pane_info = get_pane_info(herdr_cmd, pane_id)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            pane_info = get_pane_info(herdr_cmd, pane_id, timeout=min(10.0, rem), deadline=deadline)
             if pane_info:
                 status = pane_info.get("agent_status") or "unknown"
 
         if status in ("idle", "done", "unknown"):
-            logger.info(f"Coordinator [{prompt_target}] 当前状态: {status}，执行唤醒注入...")
-            proc = subprocess.run(
-                [
-                    *herdr_cmd,
-                    "agent",
-                    "prompt",
-                    prompt_target,
-                    message,
-                    "--wait",
-                    "--until",
-                    "working",
-                    "--timeout",
-                    "30000",
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+            logger.info(f"Coordinator [{prompt_target}] 当前状态: {status}，执行唤醒注入与执行核查...")
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            receipt = deliver_and_confirm(
+                herdr_cmd=herdr_cmd,
+                target=prompt_target,
+                message=message,
+                logger=logger,
+                pane_id=pane_id,
+                allow_key_assist=True,
+                deadline=deadline,
+                attempt_state=attempt_state,
             )
-            is_prompt_success = False
-            if proc.returncode == 0:
-                is_prompt_success = True
-                try:
-                    out_json = json.loads(proc.stdout)
-                    if isinstance(out_json, dict) and (out_json.get("error") or out_json.get("success") is False):
-                        is_prompt_success = False
-                except Exception:
-                    pass
-
-            if is_prompt_success:
-                logger.info(f"成功唤醒 Coordinator [{prompt_target}]！")
+            _LAST_NOTIFICATION_RECEIPT = receipt
+            logger.info(
+                f"[DELIVERY_RECEIPT] target={receipt.target} status={receipt.status} "
+                f"delivered={receipt.delivered} confirmed={receipt.confirmed} "
+                f"keys={receipt.key_inject_count} detail={receipt.detail}"
+            )
+            if receipt.confirmed:
+                logger.info(f"成功唤醒并独立确认 Coordinator [{prompt_target}] 处于 working 状态！")
+                _NOTIFICATION_HISTORY[event_key] = receipt
+                _NOTIFICATION_HISTORY[target_event_key] = receipt
                 return True
-
-            err_code = _prompt_error_code(proc)
-            if err_code in _DELIVERED_DESPITE_ERROR_CODES:
-                logger.info(
-                    f"Prompt 已投递至 Coordinator [{prompt_target}]（{err_code}，状态翻转慢），视为送达成功，不再回退重发。"
+            elif receipt.delivered:
+                logger.warning(
+                    f"Prompt/文本已投递至 Coordinator [{prompt_target}]（status={receipt.status}），"
+                    f"视为送达，不再回退重发全文。"
                 )
+                _NOTIFICATION_HISTORY[event_key] = receipt
+                _NOTIFICATION_HISTORY[target_event_key] = receipt
                 return True
-
-            err_msg = proc.stderr.strip() or proc.stdout.strip()
-            logger.warning(
-                f"Prompt 注入失败 (code={proc.returncode}, {err_msg})，尝试 Pane 级稳健回退唤醒..."
-            )
-            if pane_id:
-                try:
-                    r1 = subprocess.run([*herdr_cmd, "pane", "send-text", pane_id, message], capture_output=True, text=True)
-                    time.sleep(0.25)
-                    r2 = subprocess.run([*herdr_cmd, "pane", "send-keys", pane_id, "Enter"], capture_output=True, text=True)
-                    if r1.returncode == 0 and r2.returncode == 0:
-                        logger.info(f"成功通过 Pane 回退机制唤醒 Coordinator [{coordinator}] (Pane: {pane_id})！")
-                        return True
-                    else:
-                        logger.error(f"Pane 级唤醒异常: send-text code={r1.returncode}, send-keys code={r2.returncode}")
-                except Exception as e:
-                    logger.error(f"Pane 级唤醒异常: {e}")
+            elif receipt.status == DELIVERY_STATUS_UNKNOWN_ACCEPTANCE or receipt.delivery_state == "unknown":
+                logger.warning(
+                    f"Prompt 传输或确认超时至 Coordinator [{prompt_target}]（status=unknown_acceptance），"
+                    f"接受性不明，按规则严格禁止重发全文，保留未知状态。"
+                )
+                _NOTIFICATION_HISTORY[event_key] = receipt
+                _NOTIFICATION_HISTORY[target_event_key] = receipt
+                return True
             else:
-                logger.error(f"无法确定 Coordinator [{coordinator}] 的 pane_id，无法执行 Pane 回退唤醒！")
-            return False
+                logger.error(f"向 Coordinator [{prompt_target}] 投递失败: {receipt.detail}")
+                _LAST_NOTIFICATION_RECEIPT = receipt
+                return False
 
         logger.debug(f"Coordinator 仍在忙碌状态 ({status})，15秒后重试...")
-        time.sleep(15)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(15.0, rem))
 
-    logger.warning("等待 Coordinator 空闲超时，尝试单向发送通知...")
-    proc = subprocess.run(
-        [*herdr_cmd, "agent", "prompt", prompt_target, message],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+    # 超出等待预算
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        logger.warning(f"等待 Coordinator 空闲超时且总预算耗尽 (budget={budget}s)，停止执行，禁止无界发起新轮")
+        _LAST_NOTIFICATION_RECEIPT = DeliveryReceipt(
+            target=prompt_target,
+            pane_id=pane_id,
+            status=DELIVERY_STATUS_FAILED,
+            delivery_state="failed",
+            execution_state="timeout",
+            confirmed=False,
+            delivered=False,
+            err_code="budget_exhausted",
+            detail=f"等待 Coordinator 空闲超时且总预算耗尽 (budget={budget}s)",
+        )
+        return False
+
+    logger.warning("等待 Coordinator 空闲超时，尝试单向发送通知（禁用按键干扰）...")
+    receipt = deliver_and_confirm(
+        herdr_cmd=herdr_cmd,
+        target=prompt_target,
+        message=message,
+        logger=logger,
+        pane_id=pane_id,
+        allow_key_assist=False,
+        prompt_timeout_ms=10000,
+        deadline=deadline,
+        attempt_state=attempt_state,
     )
-    is_oneway_success = False
-    if proc.returncode == 0:
-        is_oneway_success = True
-        try:
-            out_json = json.loads(proc.stdout)
-            if isinstance(out_json, dict) and (out_json.get("error") or out_json.get("success") is False):
-                is_oneway_success = False
-        except Exception:
-            pass
-
-    if is_oneway_success:
-        logger.info(f"单向发送通知成功！")
+    _LAST_NOTIFICATION_RECEIPT = receipt
+    logger.info(
+        f"[ONEWAY_DELIVERY_RECEIPT] target={receipt.target} status={receipt.status} "
+        f"delivered={receipt.delivered} confirmed={receipt.confirmed} detail={receipt.detail}"
+    )
+    if bool(receipt):
+        _NOTIFICATION_HISTORY[event_key] = receipt
+        _NOTIFICATION_HISTORY[target_event_key] = receipt
         return True
-
-    err_code = _prompt_error_code(proc)
-    if err_code in _DELIVERED_DESPITE_ERROR_CODES:
-        logger.info(f"单向 Prompt 已投递至 Coordinator [{prompt_target}]（{err_code}），视为送达成功，不再回退重发。")
-        return True
-
-    err_msg = proc.stderr.strip() or proc.stdout.strip()
-    logger.warning(f"单向 Prompt 注入失败 (code={proc.returncode}, {err_msg})，尝试 Pane 级回退...")
-    if pane_id:
-        try:
-            r1 = subprocess.run([*herdr_cmd, "pane", "send-text", pane_id, message], capture_output=True, text=True)
-            time.sleep(0.25)
-            r2 = subprocess.run([*herdr_cmd, "pane", "send-keys", pane_id, "Enter"], capture_output=True, text=True)
-            if r1.returncode == 0 and r2.returncode == 0:
-                logger.info(f"单向 Pane 回退发送成功 (Pane: {pane_id})！")
-                return True
-            else:
-                logger.error(f"单向 Pane 回退发送失败: send-text code={r1.returncode}, send-keys code={r2.returncode}")
-        except Exception as e:
-            logger.error(f"单向 Pane 发送异常: {e}")
     return False
 
 
@@ -644,39 +1783,7 @@ def run_git(cwd: str, *args: str) -> subprocess.CompletedProcess[str]:
 # ==============================================================================
 # 自动解卡引擎 (Auto-Unblock Engine for Multi-CLI Trust & Prompts)
 # ==============================================================================
-
-def read_agent_output(herdr_cmd: list[str], target: str, lines: int = 40) -> str:
-    """读取目标 Agent 的终端屏幕文本（多源自适应）"""
-    for src in ("recent-unwrapped", "recent", "visible", "detection"):
-        try:
-            proc = subprocess.run(
-                [*herdr_cmd, "agent", "read", target, "--source", src, "--lines", str(lines)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            if proc.returncode == 0 and proc.stdout and proc.stdout.strip():
-                return proc.stdout.strip()
-        except Exception:
-            pass
-    return ""
-
-
-def send_agent_keys(herdr_cmd: list[str], target: str, keys: list[str]) -> bool:
-    """向目标 Agent 发送按键模拟指令"""
-    try:
-        proc = subprocess.run(
-            [*herdr_cmd, "agent", "send-keys", target, *keys],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
-
+# 注：read_agent_output 与 send_agent_keys 已统一收敛至文件前部规范定义处。
 
 def detect_unblock_action(output_text: str) -> Optional[tuple[str, list[str], str]]:
     """
@@ -1012,8 +2119,13 @@ def resolve_agy_session_id(cwd: str) -> Optional[str]:
     return None
 
 
-def get_all_herdr_agents(herdr_cmd: list[str]) -> list[dict[str, Any]]:
+def get_all_herdr_agents(herdr_cmd: list[str], timeout: float = 10.0, deadline: Optional[float] = None) -> list[dict[str, Any]]:
     """查询 Herdr 实例中管理的所有活跃 Agent 列表"""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return []
+        timeout = min(timeout, max(0.001, remaining))
     try:
         proc = subprocess.run(
             [*herdr_cmd, "agent", "list"],
@@ -1021,6 +2133,7 @@ def get_all_herdr_agents(herdr_cmd: list[str]) -> list[dict[str, Any]]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=timeout,
         )
         if proc.returncode == 0 and proc.stdout:
             data = json.loads(proc.stdout)
@@ -1596,14 +2709,14 @@ def detect_rate_limit_or_quota(output_text: str) -> Optional[dict[str, Any]]:
         r"reached your weekly limit",
         r"reached your limit for today",
         r"the stream was interrupted",
-        r"code 429",
         r"dorefreshquota: skipped \(throttled\)",
     ]
     is_quota_exhausted = any(re.search(p, text_lower) for p in quota_exhausted_patterns)
 
     rate_limit_patterns = [
         r"rate limit (?:reached|exceeded)",
-        r"429 too many requests",
+        r"(?:\bcode[=: ]+|\bhttp[=: ]+)?\b429\b(?=\s+too many requests|\s*[,;:]|$)",
+        r"\b(?:code|http)[=: ]+429\b",
         r"too many requests",
         r"please wait \d+",
         r"try again in \d+",
@@ -1616,18 +2729,25 @@ def detect_rate_limit_or_quota(output_text: str) -> Optional[dict[str, Any]]:
 
     limit_type = "quota_exhausted" if is_quota_exhausted else "rate_limit"
 
-    duration_seconds = parse_time_duration(output_text)
+    retry_after = re.search(r"retry-after[=: ]+(\d+)\b", text_lower)
+    duration_seconds = int(retry_after.group(1)) if retry_after else parse_time_duration(output_text)
 
-    # 匹配 ISO 日期时间
-    iso_match = re.search(r"(\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2})", text_lower)
+    # 匹配 ISO 日期时间，保留服务端时区。
+    iso_match = re.search(
+        r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?",
+        output_text, re.IGNORECASE,
+    )
     if iso_match:
         try:
-            target_dt = datetime.fromisoformat(iso_match.group(1))
+            target_dt = datetime.fromisoformat(iso_match.group().upper().replace("Z", "+00:00"))
             duration_seconds = max(60, int(target_dt.timestamp() - now))
         except Exception:
             pass
 
+    explicit_retry = retry_after is not None or duration_seconds > 0
     # 兜底默认时长
+    if retry_after is not None:
+        duration_seconds = max(1, duration_seconds)
     if duration_seconds <= 0:
         if "weekly" in text_lower:
             duration_seconds = 7 * 86400
@@ -1658,6 +2778,7 @@ def detect_rate_limit_or_quota(output_text: str) -> Optional[dict[str, Any]]:
     return {
         "limit_type": limit_type,
         "duration_seconds": duration_seconds,
+        "explicit_retry": explicit_retry,
         "target_time": target_time,
         "target_time_str": target_time_str,
         "reason": reason,
@@ -1824,9 +2945,11 @@ def probe_cli_command(
     通过子进程执行测试探针，检查返回内容与状态码。
     返回: True (额度正常/已恢复) / False (仍受限或执行异常)
     """
+    isolated_cwd = tempfile.mkdtemp(prefix="herdr-watch-probe-")
     try:
         proc = subprocess.run(
             cmd_args,
+            cwd=isolated_cwd,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1881,6 +3004,8 @@ def probe_cli_command(
         if logger:
             logger.info(f"[PROBE] {client_name} 探测执行异常: {exc}")
         return False
+    finally:
+        shutil.rmtree(isolated_cwd, ignore_errors=True)
 
 
 def probe_worker_quota_recovery(
@@ -1903,7 +3028,10 @@ def probe_worker_quota_recovery(
             return probe_codex_sub2api(logger=logger)
         codex_bin = find_cli_executable("codex")
         if codex_bin:
-            return probe_cli_command([codex_bin, "exec", "echo 1"], timeout=20, logger=logger, client_name="Codex")
+            return probe_cli_command(
+                [codex_bin, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "echo 1"],
+                timeout=20, logger=logger, client_name="Codex",
+            )
         return False
 
     # 2. Agy (Antigravity) 专用探活
@@ -1913,7 +3041,7 @@ def probe_worker_quota_recovery(
             if logger:
                 logger.warning("[PROBE] 未找到 agy 可执行文件，无法执行探活")
             return False
-        cmd = [agy_bin, "-p", "1", "--print-timeout", "15s", "--dangerously-skip-permissions"]
+        cmd = [agy_bin, "--sandbox", "--disable-slash-commands", "--print-timeout", "15s", "--print", "1"]
         return probe_cli_command(cmd, timeout=25, logger=logger, client_name="Agy")
 
     # 3. Cby / CodeBuddy 专用探活
@@ -1923,7 +3051,7 @@ def probe_worker_quota_recovery(
             if logger:
                 logger.warning("[PROBE] 未找到 cby/codebuddy 可执行文件，无法执行探活")
             return False
-        cmd = [cby_bin, "-p", "1"]
+        cmd = [cby_bin, "--tools", "", "--no-session-persistence", "-p", "1"]
         return probe_cli_command(cmd, timeout=25, logger=logger, client_name="CodeBuddy")
 
     # 4. Gemini CLI 专用探活
@@ -1943,7 +3071,7 @@ def probe_worker_quota_recovery(
             if logger:
                 logger.warning("[PROBE] 未找到 pi 可执行文件，无法执行探活")
             return False
-        cmd = [pi_bin, "-p", "--no-tools", "1"]
+        cmd = [pi_bin, "-p", "--no-tools", "--no-session", "--no-extensions", "--no-skills", "--no-mcp", "--no-context-files", "1"]
         return probe_cli_command(cmd, timeout=25, logger=logger, client_name="Pi")
 
     # 6. Claude 专用探活
@@ -2080,10 +3208,19 @@ def check_and_handle_idle_alert(
     # 1. 若任务已完成、或处于探活/冷却状态，重置闲置状态，不报异常闲置
     is_probing_or_cooling = task_state.get("status") in ("probing", "cooling")
     if completed or is_probing_or_cooling:
+        target_coord = task_state.get("coordinator") or getattr(args, "coordinator", None)
         task_state["idle_alert"] = False
         task_state["idle_seconds"] = 0
-        task_state.pop("idle_alert_message", None)
+        last_idle_msg = task_state.pop("idle_alert_message", None)
+        if last_idle_msg:
+            norm_last = " ".join(last_idle_msg.strip().split())
+            clear_notification_history(target=target_coord, norm_msg=norm_last)
         task_state.pop("last_idle_notify_time", None)
+        task_state.pop("idle_alert_time", None)
+        task_state.pop("idle_alert_sent", None)
+        task_state.pop("notification_status", None)
+        task_state.pop("notification_delivered", None)
+        task_state.pop("delivery_state", None)
         return None, False
 
     # 2. 若 Worker 状态非 idle/done（如 unknown、working、blocked 或其它状态），
@@ -2096,10 +3233,19 @@ def check_and_handle_idle_alert(
             logger.info(
                 f"Worker [{args.worker}] 状态变为非闲置 ({worker_status})，终止本次连续闲置周期。"
             )
+        target_coord = task_state.get("coordinator") or getattr(args, "coordinator", None)
         task_state["idle_alert"] = False
         task_state["idle_seconds"] = 0
-        task_state.pop("idle_alert_message", None)
+        last_idle_msg = task_state.pop("idle_alert_message", None)
+        if last_idle_msg:
+            norm_last = " ".join(last_idle_msg.strip().split())
+            clear_notification_history(target=target_coord, norm_msg=norm_last)
         task_state.pop("last_idle_notify_time", None)
+        task_state.pop("idle_alert_time", None)
+        task_state.pop("idle_alert_sent", None)
+        task_state.pop("notification_status", None)
+        task_state.pop("notification_delivered", None)
+        task_state.pop("delivery_state", None)
         return None, False
 
     # 3. 仅在 flag 或 git 模式下且交付未满足时，针对持续 idle/done 执行闲置告警
@@ -2108,6 +3254,11 @@ def check_and_handle_idle_alert(
             idle_start_time = now
             task_state["idle_seconds"] = 0
             task_state.pop("last_idle_notify_time", None)
+            task_state.pop("idle_alert_time", None)
+            task_state.pop("idle_alert_sent", None)
+            task_state.pop("notification_status", None)
+            task_state.pop("notification_delivered", None)
+            task_state.pop("delivery_state", None)
             return idle_start_time, False
 
         idle_seconds = max(0.0, now - idle_start_time)
@@ -2116,8 +3267,9 @@ def check_and_handle_idle_alert(
         if idle_seconds >= grace:
             task_state["idle_alert"] = True
 
-            # 若本次周期已经成功送达通知，则保持单次提醒，本次周期不再重复发送
-            if idle_alert_sent:
+            # 若本次周期已经成功送达通知，或此前通知处于 unknown 状态（接受性不明，严格禁止重发全文），
+            # 则保持单次提醒，本次周期不再重复发送全文
+            if idle_alert_sent or (task_state.get("notification_status") == "unknown" and task_state.get("idle_alert_time")):
                 return idle_start_time, True
 
             # 若尚未成功送达（首次触发，或此前发送失败），检查节流间隔（至少 60 秒重试一次）
@@ -2154,10 +3306,17 @@ def check_and_handle_idle_alert(
                 task_state["last_idle_notify_time"] = now
                 task_state["idle_alert_time"] = now
                 task_state["idle_alert_message"] = idle_msg
-                task_state["notification_delivered"] = notified
-                task_state["notification_status"] = "delivered" if notified else "failed"
 
-                if notified:
+                receipt = get_last_notification_receipt()
+                update_task_notification_state(task_state, notified, receipt)
+
+                if task_state.get("notification_status") == "unknown":
+                    idle_alert_sent = True
+                    task_state["idle_alert_sent"] = True
+                    logger.warning(
+                        f"【通知状态未知】Worker 闲置提醒接受性不明（超时），禁止重复发送全文。"
+                    )
+                elif notified:
                     idle_alert_sent = True
                     task_state["idle_alert_sent"] = True
                     logger.info(f"【通知已送达】Worker 闲置提醒已送达 Coordinator [{args.coordinator}]。")
@@ -2487,7 +3646,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
             status = data.get("status")
             pid = data.get("pid", 0)
 
-            if status != "running" or not is_pid_alive(pid):
+            if status not in ("running", "probing", "cooling") or not is_pid_alive(pid):
                 p.unlink(missing_ok=True)
                 cleaned_count += 1
         except Exception:
@@ -2501,6 +3660,32 @@ def cmd_clean(args: argparse.Namespace) -> int:
 # 核心启动逻辑 (cmd_start)
 # ==============================================================================
 
+def resume_after_quota(herdr_cmd, args, task_state, worker_status, logger) -> bool:
+    """Resume once, and report running only after Herdr confirms execution."""
+    pending = task_state.get("resume_delivery_pending")
+    if not pending and worker_status != "working":
+        receipt = deliver_and_confirm(
+            herdr_cmd, args.worker, RESUME_TASK_PROMPT, logger=logger, max_wait_seconds=45,
+        )
+        if receipt.confirmed:
+            worker_status = "working"
+        elif receipt.delivered or receipt.delivery_state == "unknown":
+            task_state["resume_delivery_pending"] = True
+            task_state["result_message"] = "续跑指令已尝试投递，等待 Worker 确认接单"
+            logger.warning("[%s] 续跑指令等待确认，保留监听，不重复发送。", args.worker)
+        else:
+            task_state["result_message"] = "续跑指令投递失败，将重试"
+            logger.warning("[%s] 续跑指令投递失败，将重试。", args.worker)
+    if worker_status != "working":
+        return False
+    task_state["status"] = "running"
+    task_state["result_message"] = "Worker 已确认执行"
+    task_state.pop("resume_delivery_pending", None)
+    task_state.pop("next_probe_time", None)
+    logger.info("[%s] 已观测到 Worker 执行，恢复任务监听。", args.worker)
+    return True
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     """启动看门狗任务"""
     herdr_cmd = resolve_herdr_cmd()
@@ -2509,6 +3694,25 @@ def cmd_start(args: argparse.Namespace) -> int:
     worktree_path = normalize_path(args.worktree)
     flag_file_path = normalize_path(args.flag_file)
     failure_flag_file_path = normalize_path(args.failure_flag_file)
+    quota_profile = None
+    quota_model = getattr(args, "quota_model", None) or getattr(args, "quota_profile", None)
+    quota_config_path = getattr(args, "quota_config", None)
+    quota_state_path = getattr(args, "quota_state", None)
+    if quota_config_path or quota_state_path:
+        if not quota_model:
+            safe_print("[ERROR] --quota-config 和 --quota-state 需要 --quota-model。")
+            return 2
+    if quota_model:
+        try:
+            import herdr_quota as quota
+
+            quota_config, _ = quota.load_config(quota_config_path)
+            quota_profile = quota.find_profile(quota_config, quota_model)
+            quota_model = quota.model_reference(quota_profile, exact=True)
+            quota_store = quota.QuotaStore(quota_state_path)
+        except (ImportError, OSError, ValueError) as exc:
+            safe_print(f"[ERROR] 无法绑定额度模型 [{quota_model}]: {exc}")
+            return 2
 
     mode = args.mode
     if mode == "auto":
@@ -2539,7 +3743,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     # 互斥锁检测（单 Worker 排他）
     existing_state = load_task_state(group, args.worker)
-    if existing_state and existing_state.get("status") == "running":
+    if existing_state and existing_state.get("status") in ("running", "probing", "cooling"):
         old_pid = existing_state.get("pid", 0)
         old_coord = existing_state.get("coordinator", "unknown")
         old_start = existing_state.get("start_time", 0)
@@ -2660,6 +3864,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         "git_info": {},
         "result_message": "",
     }
+    if quota_profile:
+        task_state["quota_model"] = quota_model
     save_task_state(task_state)
 
     base_commit = args.base_commit
@@ -2687,11 +3893,14 @@ def cmd_start(args: argparse.Namespace) -> int:
             task_state["status"] = "error"
             task_state["result_message"] = invalid_base_msg
             notified = notify_coordinator(herdr_cmd, args.coordinator, invalid_base_msg, logger)
-            task_state["notification_delivered"] = notified
-            task_state["notification_status"] = "delivered" if notified else "failed"
+            update_task_notification_state(task_state, notified)
             save_task_state(task_state)
             if not notified:
                 logger.error(f"【通知送达失败】无法向 Coordinator [{args.coordinator}] 送达 base_commit 错误通知！")
+            elif task_state.get("notification_status") == "unknown":
+                logger.warning(f"【通知状态未知】向 Coordinator [{args.coordinator}] 送达 base_commit 错误通知超时（unknown）。")
+            else:
+                logger.info(f"【通知已送达】已向 Coordinator [{args.coordinator}] 送达 base_commit 错误通知。")
             return 2
 
         base_commit = verify_res.stdout.strip()
@@ -2705,6 +3914,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     last_loop_time = time.time()
     idle_start_time: Optional[float] = None
     idle_alert_sent = False
+    last_limit_signature = ()
 
     while True:
         # 支持外部 takeover 动态更新监工
@@ -2744,11 +3954,14 @@ def cmd_start(args: argparse.Namespace) -> int:
             task_state["status"] = "timeout"
             task_state["result_message"] = timeout_msg
             notified = notify_coordinator(herdr_cmd, args.coordinator, timeout_msg, logger)
-            task_state["notification_delivered"] = notified
-            task_state["notification_status"] = "delivered" if notified else "failed"
+            update_task_notification_state(task_state, notified)
             save_task_state(task_state)
             if not notified:
                 logger.error(f"【通知送达失败】无法向 Coordinator [{args.coordinator}] 送达超时报警通知！")
+            elif task_state.get("notification_status") == "unknown":
+                logger.warning(f"【通知状态未知】向 Coordinator [{args.coordinator}] 送达超时报警通知超时（unknown）。")
+            else:
+                logger.info(f"【通知已送达】已向 Coordinator [{args.coordinator}] 送达超时报警通知。")
             return 1
 
         worker_info = get_agent_info(herdr_cmd, args.worker)
@@ -2773,41 +3986,47 @@ def cmd_start(args: argparse.Namespace) -> int:
                 save_task_state(task_state)
                 time.sleep(min(args.interval, 15))
                 continue
-            else:
-                task_state["probe_count"] = task_state.get("probe_count", 0) + 1
-                cur_count = task_state["probe_count"]
-                cli_type = task_state.get("cli_type") or infer_worker_cli_type(args.worker, group, worker_info=worker_info)
-                logger.info(f"[PROBE] 开始执行第 {cur_count} 次额度探测 (客户端: {cli_type.upper()}, Worker: [{args.worker}])...")
+            if task_state.get("resume_delivery_pending"):
+                resume_after_quota(herdr_cmd, args, task_state, worker_status, logger)
+                save_task_state(task_state)
+                time.sleep(min(args.interval, 15))
+                continue
 
-                is_alive = probe_worker_quota_recovery(
-                    cli_type=cli_type,
-                    worker_name=args.worker,
-                    group=group,
-                    logger=logger,
-                )
-                if is_alive:
-                    logger.info(f"[PROBE] ✅ 额度探测成功！{cli_type.upper()} 通道已可用，唤醒原 Worker [{args.worker}] 继续执行任务...")
-                    task_state["status"] = "running"
-                    task_state.pop("next_probe_time", None)
-                    task_state["result_message"] = "额度已恢复，已自动唤醒继续执行"
-                    save_task_state(task_state)
-
-                    # 原窗口注入统一纯净提示词，绝不加多余说明或废话
-                    subprocess.run(
-                        [*herdr_cmd, "agent", "prompt", args.worker, RESUME_TASK_PROMPT],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
+            if quota_profile:
+                try:
+                    current_quota = quota.quota_state(
+                        quota_profile, quota_config, quota_store.observations(), now,
                     )
-                    time.sleep(3)
-                    continue
-                else:
-                    logger.info(f"[PROBE] ❌ 第 {cur_count} 次探测：{cli_type.upper()} 额度仍未恢复，继续休眠 {probe_interval // 60} 分钟...")
-                    task_state["next_probe_time"] = time.time() + probe_interval
-                    task_state["updated_at"] = int(time.time())
+                    if current_quota["state"] in ("cooling", "exhausted"):
+                        task_state["next_probe_time"] = current_quota["ready_at"] or now + probe_interval
+                        save_task_state(task_state)
+                        continue
+                except (OSError, sqlite3.Error) as exc:
+                    logger.warning("[PROBE] 无法读取额度状态，稍后重试: %s", exc)
+                    task_state["next_probe_time"] = now + probe_interval
                     save_task_state(task_state)
                     continue
+
+            task_state["probe_count"] = task_state.get("probe_count", 0) + 1
+            cli_type = task_state.get("cli_type") or infer_worker_cli_type(args.worker, group, worker_info=worker_info)
+            logger.info("[PROBE] 开始第 %s 次额度探测 (%s)", task_state["probe_count"], quota_model or cli_type)
+            try:
+                if quota_profile:
+                    is_alive = quota.probe_profile(quota_store, quota_profile, logger)
+                else:
+                    is_alive = probe_worker_quota_recovery(cli_type, args.worker, group, logger)
+            except (OSError, sqlite3.Error) as exc:
+                logger.warning("[PROBE] 无法记录额度探活，稍后重试: %s", exc)
+                is_alive = False
+            if is_alive:
+                resume_after_quota(herdr_cmd, args, task_state, worker_status, logger)
+            if task_state["status"] == "probing":
+                delay = min(args.interval, 15) if task_state.get("resume_delivery_pending") else probe_interval
+                task_state["next_probe_time"] = time.time() + delay
+            save_task_state(task_state)
+            if task_state["status"] == "running":
+                time.sleep(3)
+            continue
 
         # 方案 2：如果当前处于 COOLING 状态，执行倒计时等待与自愈唤醒
         if task_state.get("status") == "cooling":
@@ -2822,48 +4041,42 @@ def cmd_start(args: argparse.Namespace) -> int:
                 save_task_state(task_state)
                 time.sleep(args.interval)
                 continue
+            enable_agy_switch = resolve_enable_agy_switch(args)
+            is_agy_worker = ("agy" in args.worker.lower()) or bool(get_all_agy_accounts())
+            if enable_agy_switch and is_agy_worker and not quota_profile:
+                load_agy_pool_ledger()
+                cur_acc = get_current_agy_account()
+                next_acc, _ = get_next_available_agy_account(current_account="")
+                target_acc = next_acc if next_acc else cur_acc
+                resumed = coordinate_agy_cluster_account_switch(
+                    herdr_cmd=herdr_cmd,
+                    triggering_worker=args.worker,
+                    next_acc=target_acc,
+                    coordinator=args.coordinator,
+                    logger=logger,
+                )
+                if resumed:
+                    task_state["status"] = "running"
+                    task_state["result_message"] = ""
             else:
-                # 冷却时间已到，自动复苏与唤醒 Worker！
-                logger.info(f"[COOLING] 冷却周期已结束！正在唤醒与自愈 Worker [{args.worker}]...")
-                task_state["status"] = "running"
-                task_state["result_message"] = ""
-                save_task_state(task_state)
-
-                enable_agy_switch = resolve_enable_agy_switch(args)
-                is_agy_worker = ("agy" in args.worker.lower()) or bool(get_all_agy_accounts())
-                if enable_agy_switch and is_agy_worker:
-                    load_agy_pool_ledger()  # 触发账本内过期账号自动复苏
-                    cur_acc = get_current_agy_account()
-                    next_acc, _ = get_next_available_agy_account(current_account="")
-                    target_acc = next_acc if next_acc else cur_acc
-                    logger.info(f"[COOLING] Agy 账号池已复苏，协同重启全部 Agy Worker 并切换至可用账号 [{target_acc}]...")
-                    coordinate_agy_cluster_account_switch(
-                        herdr_cmd=herdr_cmd,
-                        triggering_worker=args.worker,
-                        next_acc=target_acc,
-                        coordinator=getattr(args, "coordinator", None),
-                        logger=logger,
-                    )
-                    time.sleep(2)
-                    continue
-                else:
-                    # 统一纯净提示词唤醒通用/Codex/Agy Worker
-                    subprocess.run(
-                        [*herdr_cmd, "agent", "prompt", args.worker, RESUME_TASK_PROMPT],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                    )
-                    time.sleep(2)
-                    continue
+                resume_after_quota(herdr_cmd, args, task_state, worker_status, logger)
+            save_task_state(task_state)
+            time.sleep(min(args.interval, 15))
+            continue
 
         # 方案 2 & 方案 3 & 探针：最高优先级检测是否遭遇限流 429 或配额耗尽（每轮心跳无条件全量检测）
         pane_output = read_agent_output(herdr_cmd, args.worker, lines=50)
         limit_info = detect_rate_limit_or_quota(pane_output)
+        if quota_profile:
+            signature = tuple(line.strip() for line in pane_output.splitlines()
+                              if detect_rate_limit_or_quota(line)) if limit_info else ()
+            if signature and signature == last_limit_signature:
+                limit_info = None
+            else:
+                last_limit_signature = signature
 
         # 双重防御：若控制台因翻页重绘未直接抓取到文字，且 Worker 为 Agy 候选，检查本地 Agy CLI 日志最近 90s 内是否有 429/quota_exhausted
-        if not limit_info:
+        if not limit_info and not quota_profile:
             is_agy_cand = ("agy" in args.worker.lower()) or bool(get_all_agy_accounts())
             if is_agy_cand:
                 agy_log_err = check_recent_agy_cli_log_quota(window_seconds=90, min_mtime=start_time)
@@ -2888,7 +4101,16 @@ def cmd_start(args: argparse.Namespace) -> int:
 
             # 识别 Worker 的 CLI 类型与切号开关
             cli_type = infer_worker_cli_type(args.worker, group, pane_output, worker_info)
-            enable_agy_switch = resolve_enable_agy_switch(args)
+            if quota_profile:
+                cli_type = quota_profile["cli"]
+                if not limit_info.get("explicit_retry") and not getattr(args, "no_probe", False):
+                    dur_secs = getattr(args, "probe_interval", 1800)
+                    limit_info["target_time"] = time.time() + dur_secs
+                try:
+                    quota.record_limit(quota_store, quota_profile, limit_info["target_time"])
+                except (OSError, sqlite3.Error) as exc:
+                    logger.warning("[PROBE] 无法记录 Worker 冷却，继续监听: %s", exc)
+            enable_agy_switch = not quota_profile and resolve_enable_agy_switch(args)
 
             # 方案 3：仅当显式开启 Agy 切号开关且 Worker 为 Agy 且配额耗尽时，才执行集群换号
             if enable_agy_switch and cli_type == "agy" and limit_type == "quota_exhausted":
@@ -2930,6 +4152,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                 task_state["probe_interval"] = probe_interval
                 task_state["probe_count"] = 0
                 task_state["next_probe_time"] = time.time() + probe_interval
+                if quota_profile:
+                    task_state["next_probe_time"] = limit_info["target_time"]
                 task_state["probe_reason"] = reason
                 save_task_state(task_state)
                 continue
@@ -2996,11 +4220,14 @@ def cmd_start(args: argparse.Namespace) -> int:
                 task_state["status"] = "blocked"
                 task_state["result_message"] = blocked_msg
                 notified = notify_coordinator(herdr_cmd, args.coordinator, blocked_msg, logger)
-                task_state["notification_delivered"] = notified
-                task_state["notification_status"] = "delivered" if notified else "failed"
+                update_task_notification_state(task_state, notified)
                 save_task_state(task_state)
                 if not notified:
                     logger.error(f"【通知送达失败】Worker 阻塞报警无法送达 Coordinator [{args.coordinator}]！")
+                elif task_state.get("notification_status") == "unknown":
+                    logger.warning(f"【通知状态未知】向 Coordinator [{args.coordinator}] 发送阻塞报警超时（unknown）。")
+                else:
+                    logger.info(f"【通知已送达】已向 Coordinator [{args.coordinator}] 发送阻塞报警。")
                 return 0
 
         completed = False
@@ -3043,11 +4270,14 @@ def cmd_start(args: argparse.Namespace) -> int:
                         task_state["status"] = "error"
                         task_state["result_message"] = git_error_msg
                         notified = notify_coordinator(herdr_cmd, args.coordinator, git_error_msg, logger)
-                        task_state["notification_delivered"] = notified
-                        task_state["notification_status"] = "delivered" if notified else "failed"
+                        update_task_notification_state(task_state, notified)
                         save_task_state(task_state)
                         if not notified:
                             logger.error(f"【通知送达失败】无法向 Coordinator [{args.coordinator}] 送达 Git 判定错误通知！")
+                        elif task_state.get("notification_status") == "unknown":
+                            logger.warning(f"【通知状态未知】向 Coordinator [{args.coordinator}] 送达 Git 判定错误通知超时（unknown）。")
+                        else:
+                            logger.info(f"【通知已送达】已向 Coordinator [{args.coordinator}] 送达 Git 判定错误通知。")
                         return 2
 
                 msg_res = run_git(worktree_path, "log", "-1", "--pretty=%s")
@@ -3085,12 +4315,15 @@ def cmd_start(args: argparse.Namespace) -> int:
                     task_state["status"] = "blocked"
                     task_state["result_message"] = failure_msg
                     notified = notify_coordinator(herdr_cmd, args.coordinator, failure_msg, logger)
-                    task_state["notification_delivered"] = notified
-                    task_state["notification_status"] = "delivered" if notified else "failed"
+                    update_task_notification_state(task_state, notified)
                     save_task_state(task_state)
                     if not notified:
                         logger.error(
                             f"【通知送达失败】检测到 Worker 失败标志，但向 Coordinator [{args.coordinator}] 发送通知失败！对话未能被唤醒。"
+                        )
+                    elif task_state.get("notification_status") == "unknown":
+                        logger.warning(
+                            f"【通知状态未知】向 Coordinator [{args.coordinator}] 发送失败标志通知超时（unknown），禁止重发。"
                         )
                     else:
                         logger.info(f"【通知已送达】已成功唤醒 Coordinator [{args.coordinator}]。")
@@ -3160,12 +4393,15 @@ def cmd_start(args: argparse.Namespace) -> int:
             task_state["status"] = "completed"
             task_state["result_message"] = final_msg
             notified = notify_coordinator(herdr_cmd, args.coordinator, final_msg, logger)
-            task_state["notification_delivered"] = notified
-            task_state["notification_status"] = "delivered" if notified else "failed"
+            update_task_notification_state(task_state, notified)
             save_task_state(task_state)
             if not notified:
                 logger.error(
                     f"【通知送达失败】Worker 任务已完成，但向 Coordinator [{args.coordinator}] 发送完成通知失败！对话未能被唤醒。"
+                )
+            elif task_state.get("notification_status") == "unknown":
+                logger.warning(
+                    f"【通知状态未知】向 Coordinator [{args.coordinator}] 发送完成通知超时（unknown），禁止重发。"
                 )
             else:
                 logger.info(f"【通知已送达】已成功唤醒 Coordinator [{args.coordinator}]。")
@@ -3270,6 +4506,11 @@ def build_parser() -> argparse.ArgumentParser:
             dest="enable_agy_switch",
             help="显式禁用 Agy 自动切号（默认已禁用）",
         )
+        quota_binding = p.add_mutually_exclusive_group()
+        quota_binding.add_argument("--quota-model", help="绑定启动模型，例如 pi:bailian/glm-5.2@high")
+        quota_binding.add_argument("--quota-profile", help="绑定已有的额度模型别名")
+        p.add_argument("--quota-config", type=Path, help="额度管家配置，默认使用 ~/.ai-cli/quota_config.json")
+        p.add_argument("--quota-state", type=Path, help="额度管家本地状态数据库")
         p.add_argument(
             "--probe-interval",
             type=int,

@@ -36,6 +36,13 @@ Copy-Item (Join-Path $ToolkitRoot "bin\herdr-watch.cmd") (Join-Path $AiCliBin "h
 Copy-Item (Join-Path $ToolkitRoot "bin\herdr-sync-names.cmd") (Join-Path $AiCliBin "herdr-sync-names.cmd") -Force
 Copy-Item (Join-Path $ToolkitRoot "bin\herdr-failover.cmd") (Join-Path $AiCliBin "herdr-failover.cmd") -Force
 
+Copy-Item (Join-Path $ToolkitRoot "core\herdr_quota.py") (Join-Path $AiCliTools "herdr_quota.py") -Force
+@("herdr_quota_web.py", "quota_web.html", "quota_web.css", "quota_web.js") | ForEach-Object {
+    Copy-Item (Join-Path $ToolkitRoot "core\$_") (Join-Path $AiCliTools $_) -Force
+}
+Copy-Item (Join-Path $ToolkitRoot "core\quota_config.template.json") (Join-Path $AiCliTools "quota_config.template.json") -Force
+Copy-Item (Join-Path $ToolkitRoot "bin\herdr-quota.cmd") (Join-Path $AiCliBin "herdr-quota.cmd") -Force
+
 # 2.5 生成可重定位运行时副本到 Skill（单源一致性，供 cc-switch 云同步）
 $PackageScript = Join-Path $ToolkitRoot "scripts\package_failover.py"
 if (Test-Path $PackageScript) {

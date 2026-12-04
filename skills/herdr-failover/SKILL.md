@@ -10,13 +10,14 @@ description: "主控 Coordinator 额度耗尽时自动拉起候选备用 CLI 接
 1. **默认不实际接管（dry-run）**：`herdr-failover start` 默认仅诊断，不真正拉起候选 CLI。只有显式 `--execute` 才启用实际接管。
 2. **仅额度耗尽才切换**：只有「额度耗尽（quota exhausted）」才立即触发；429 短限流、503 临时故障仅在「持续故障确证通道阻断」（新事件 + 持续 `--service-fault-window` 秒 + `--service-fault-probes` 次失败探针 + 有已登记任务）时才触发，单次 503 短波动不触发。
 3. **仅已登记任务才切换**：存在已登记未完成任务/待处理消息才切换；历史错误（首次基线 + 事件指纹去重）不重复触发。
-4. **候选 CLI 可配置（版本化 schema）**，默认顺序（model ID 与 high 档位经本机 CLI 帮助确认）：
-   - `codex` — `gpt-6.1-sol`（reasoning=high，`-c model_reasoning_effort="high"`）
+4. **候选 CLI 可配置（版本化 schema）**，默认顺序（真实 CLI 模型名与思考档位已核对；Agy 带档位模型名不传 `--effort`）：
+   - `codex` — `gpt-6.2-sol`（reasoning=high，`-c model_reasoning_effort="high"`；本地服务商可用性暂定）
+   - `agy` — `gemini-4-carbon-high`（Agy 带档位模型名，不传 `--effort`）
+   - `agy-neon` — `gemini-4-neon-high`（Agy 带档位模型名，不传 `--effort`）
    - `cby` — `deepseek-v4-pro`（`--effort high`）
    - `pi` — `claude-opus-4-6-thinking`（provider 跨主机可配置，`--thinking high`）
-   - `agy` — `gemini-3.8-flash`（`--effort high`）
-   - 未知 cli/model/档位一律 blocked，不静默降级；探活与启动使用同一 model/档位参数。
-   - 候选选择排除原主控自身（防自己接替自己），失败后顺序降级。
+   - 未知 cli/model/档位或 Agy 带档位矛盾配置一律 blocked，不静默降级；探活在隔离临时目录且只读/无工具执行，不访问用户工作区。
+   - 支持保留旧版 `failover_config.json` 手动 `order` 兼容，或通过 `--selection-policy quota` 接入 `herdr-quota` 路由；候选选择排除原主控自身、已耗尽及已下线候选，失败后顺序降级。
 5. **交还闭环**：原主控额度恢复（连续 2 次 nonce 探活成功）后，必须等候选主控「停止派发 + 写唯一 epoch 交接文件 ACK」且 pane 真实 idle 才向原主控发送恢复通知（校验送达成功）；超时绝不唤醒原主控。
 6. **零 Token 守护**：注入 Prompt 走 `herdr pane send-text` + `send-keys enter`。
 
@@ -100,6 +101,7 @@ cd <cc-switch-skills>\herdr-failover\scripts
 .\herdr-failover.cmd --help
 .\herdr-failover.cmd config show
 .\herdr-failover.cmd start --coordinator <pane_id> --group <group> --execute
+.\herdr-quota.cmd route --dry-run --task implement --difficulty standard
 ```
 
 **先决条件**（cc-switch 仅负责 Skill 分发，不保证安装以下依赖）：

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/../core/herdr_quota.py" ]; then
+    exec python3 "$SCRIPT_DIR/../core/herdr_quota.py" "$@"
+elif [ -f "$HOME/.ai-cli/tools/herdr_quota.py" ]; then
+    exec python3 "$HOME/.ai-cli/tools/herdr_quota.py" "$@"
+else
+    echo "[ERROR] herdr-quota: 未找到运行时 herdr_quota.py（core/ 或 ~/.ai-cli/tools/）。" >&2
+    exit 2
+fi

@@ -134,6 +134,8 @@ herdr agent list
 
 ---
 
+如果已安装 `herdr-quota`，派发前可用 `herdr-quota route --dry-run --task implement --difficulty standard --task-id issue-42` 选择符合任务能力要求的模型。将 `issue-42` 换成本次任务的稳定编号，同优先级的模型按配置权重分配，重试沿用原编号。按 `selected.argv` 启动 Worker，并把 `selected.watch_args` 传给 `herdr-watch`。如果没有合格候选，保留任务的能力要求并等待额度恢复或调整可用配置。
+
 ### 第 2 步：显式开窗与窗格划分
 
 #### 方式 A：创建独立显式标签页（强力推荐，多 Agent 竞技/展示标配）

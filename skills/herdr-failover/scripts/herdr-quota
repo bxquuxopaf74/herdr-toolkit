@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Herdr Quota — 可重定位启动器（随 Skill 一起分发，供 cc-switch 云同步后任意主机使用）
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+PYTHON=""
+for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        PYTHON="$candidate"
+        break
+    fi
+done
+
+if [ -z "$PYTHON" ]; then
+    echo "[ERROR] herdr-quota: 未找到 python3/python。请先安装 Python 3.9+ 并加入 PATH。" >&2
+    echo "        cc-switch 仅负责 Skill 分发，不保证安装 Python/Herdr/凭证。" >&2
+    exit 2
+fi
+
+exec "$PYTHON" "$SCRIPT_DIR/herdr_quota.py" "$@"

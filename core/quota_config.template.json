@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "fresh_seconds": 3600,
+  "expiry_seconds": 21600,
+  "pools": {
+    "codex-local": 20
+  },
+  "profiles": [
+    {
+      "id": "agy-hydrogen-low",
+      "aliases": ["hydrogen-light"],
+      "cli": "agy",
+      "model": "gemini-4-hydrogen-low",
+      "reasoning": "low",
+      "account": "agy-local",
+      "capabilities": {
+        "read": 1,
+        "diagnose": 1,
+        "implement": 1,
+        "review": 1
+      },
+      "tools": ["shell", "git"],
+      "permissions": ["workspace-read", "workspace-write"],
+      "priority": 10,
+      "weight": 8,
+      "notes": "轻量对话/日历/简单文档默认（用户确认额度特别多；Agy 带档位模型名不传 --effort）。"
+    },
+    {
+      "id": "cby-flash-low",
+      "aliases": ["cby-light"],
+      "cli": "codebuddy",
+      "model": "deepseek-v4.1-flash",
+      "reasoning": "low",
+      "account": "codebuddy-local",
+      "capabilities": {
+        "read": 1,
+        "diagnose": 1,
+        "implement": 1,
+        "review": 1
+      },
+      "tools": ["shell", "git"],
+      "permissions": ["workspace-read", "workspace-write"],
+      "priority": 10,
+      "weight": 2,
+      "notes": "轻量快恢复候选（DeepSeek-V4.1-Flash-1017 官方高并发/低时延；权重低于 Hydrogen）。"
+    },
+    {
+      "id": "agy-hydrogen-medium",
+      "aliases": ["hydrogen-standard"],
+      "cli": "agy",
+      "model": "gemini-4-hydrogen-medium",
+      "reasoning": "medium",
+      "account": "agy-local",
+      "capabilities": {
+        "read": 2,
+        "diagnose": 2,
+        "implement": 2,
+        "review": 2
+      },
+      "tools": ["shell", "git"],
+      "permissions": ["workspace-read", "workspace-write"],
+      "priority": 20,
+      "weight": 8,
+      "notes": "简单文档与普通功能/日常 bug 修复默认（官方支持 low/medium/high/xhigh；Agy 带档位模型名不传 --effort）。"
+    },
+    {
+      "id": "codex-sol-high",
+      "aliases": ["codex-complex", "cxd-sol-high"],
+      "cli": "codex",
+      "model": "gpt-6.2-sol",
+      "reasoning": "high",
+      "account": "codex-local",
+      "pool": "codex-local",
+      "tools": ["shell", "git"],
+      "permissions": ["workspace-read", "workspace-write"],
+      "priority": 30,
+      "weight": 3,
+      "notes": "复杂任务优先候选（OpenAI 官方 gpt-6.2-sol；本地服务商可用性与跨族横向排序为暂定策略）。"
+    },
+    {
+      "id": "agy-carbon-high",
+      "aliases": ["carbon-complex"],
+      "cli": "agy",
+      "model": "gemini-4-carbon-high",
+      "reasoning": "high",
+      "account": "agy-local",
+      "tools": ["shell", "git"],
+      "permissions": ["workspace-read", "workspace-write"],
+      "priority": 32,
+      "weight": 2,
+      "notes": "复杂工程/深度验证候选（Google 官方最强推理定位；跨族排序为暂定策略；不传 --effort）。"
+    },
+    {
+      "id": "agy-neon-high",
+      "aliases": ["neon-complex"],
+      "cli": "agy",
+      "model": "gemini-4-neon-high",
+      "reasoning": "high",
+      "account": "agy-local",
+      "tools": ["shell", "git"],
+      "permissions": ["workspace-read", "workspace-write"],
+      "priority": 34,
+      "weight": 2,
+      "notes": "复杂工程/快速端到端候选（Google 官方定位；跨族排序为暂定策略；不传 --effort）。"
+    },
+    {
+      "id": "cby-pro-high",
+      "aliases": ["deepseek-pro-complex"],
+      "cli": "codebuddy",
+      "model": "deepseek-v4-pro",
+      "reasoning": "high",
+      "account": "codebuddy-local",
+      "tools": ["shell", "git"],
+      "permissions": ["workspace-read", "workspace-write"],
+      "priority": 36,
+      "weight": 1,
+      "notes": "复杂任务候选（DeepSeek-V4-Pro-0813 官方支持与基准已核对；按少量近似配额留给复杂任务）。"
+    }
+  ]
+}
