@@ -3786,10 +3786,11 @@ def cmd_start(args: argparse.Namespace) -> int:
             daemon_cmd_args.extend(["--log-file", log_file])
 
         script_abs = os.path.abspath(__file__)
+        py_flags = ["-B"] if sys.dont_write_bytecode else []
 
         if sys.platform.startswith("win32"):
             python_bin = sys.executable
-            cmd = [python_bin, script_abs, *daemon_cmd_args]
+            cmd = [python_bin, *py_flags, script_abs, *daemon_cmd_args]
             CREATE_NO_WINDOW = 0x08000000
             proc = subprocess.Popen(
                 cmd,
@@ -3800,7 +3801,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             )
         else:
             python_bin = sys.executable
-            cmd = [python_bin, script_abs, *daemon_cmd_args]
+            cmd = [python_bin, *py_flags, script_abs, *daemon_cmd_args]
             proc = subprocess.Popen(
                 cmd,
                 start_new_session=True,

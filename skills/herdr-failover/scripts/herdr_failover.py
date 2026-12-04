@@ -805,26 +805,29 @@ def probe_coordinator_recovery(probe_spec: Optional[dict[str, Any]], logger: Opt
 def _load_quota_context(
     quota_config_path: Optional[Path] = None,
     quota_state_path: Optional[Path] = None,
-) -> tuple[Any, Optional[dict[str, Any]], Any, dict[str, Any]]:
-    """Best-effort 加载 herdr_quota 配置与本机观测库（未知余额保持 unknown，不虚构）。"""
+) -> tuple[Any, Optional[dict[str, Any]], Any, dict[str, Any], Optional[str]]:
+    """Best-effort 加载 herdr_quota 配置与本机观测库；返回 (mod, cfg, store, observations, err)。"""
     try:
         import herdr_quota as quota_mod
-    except Exception:
-        return None, None, None, {}
+    except Exception as exc:
+        return None, None, None, {}, f"无法导入 herdr_quota: {exc}"
     cfg = None
+    err: Optional[str] = None
     try:
         cfg, _ = quota_mod.load_config(quota_config_path)
-    except Exception:
+    except Exception as exc:
         cfg = None
+        err = f"quota 配置不可用或校验失败: {exc}"
     store = None
     observations: dict[str, Any] = {}
     try:
         store = quota_mod.QuotaStore(quota_state_path)
         if store.path.exists():
             observations = store.observations()
-    except Exception:
+    except Exception as exc:
         observations = {}
-    return quota_mod, cfg, store, observations
+        err = err or f"quota 状态库读取失败: {exc}"
+    return quota_mod, cfg, store, observations, err
 
 
 def _match_quota_profile(quota_mod: Any, quota_cfg: Optional[dict[str, Any]], candidate: dict[str, Any]) -> tuple[Optional[dict[str, Any]], Optional[str]]:
@@ -878,6 +881,40 @@ def _record_probe_outcome_to_quota(
         pass
 
 
+def _quota_rejection_reason(quota_mod: Any, quota_cfg: Optional[dict[str, Any]], routed: dict[str, Any], candidate: dict[str, Any]) -> str:
+    """在显式 quota 模式下，解释候选为何未进入合格路由列表。"""
+    queries: list[str] = []
+    if candidate.get("quota_profile"):
+        queries.append(str(candidate["quota_profile"]))
+    if candidate.get("id"):
+        queries.append(str(candidate["id"]))
+    for alias in candidate.get("aliases") or []:
+        queries.append(str(alias))
+    cli = str(candidate.get("cli") or "")
+    model = str(candidate.get("model") or "")
+    if cli and model and quota_mod:
+        cli_short = quota_mod.CLI_NAMES.get(cli, cli)
+        provider = candidate.get("provider")
+        model_ref = f"{provider}/{model}" if (provider and cli == "pi" and not model.startswith(provider + "/")) else model
+        reasoning = candidate.get("reasoning")
+        if reasoning:
+            queries.append(f"{cli_short}:{model_ref}@{reasoning}")
+        queries.append(f"{cli_short}:{model_ref}")
+    raw_profiles = (quota_cfg or {}).get("profiles", [])
+    matched_refs: set[str] = set()
+    if quota_mod:
+        for prof in raw_profiles:
+            for q in queries:
+                if quota_mod.matches_profile(prof, q):
+                    matched_refs.add(quota_mod.model_reference(prof, exact=True))
+                    if prof.get("id"):
+                        matched_refs.add(str(prof["id"]))
+    for rej in routed.get("rejected", []):
+        if rej.get("reference") in matched_refs or rej.get("profile") in matched_refs or rej.get("profile") in queries:
+            return ",".join(rej.get("reasons", [])) or "rejected-by-quota-route"
+    return "unmatched-in-quota-config"
+
+
 def select_backup_cli(
     candidates: list[dict[str, Any]],
     self_cli_type: Optional[str],
@@ -895,24 +932,43 @@ def select_backup_cli(
     选择第一个可用候选，排除原主控自身与已耗尽候选，结合 herdr-quota 状态与选择策略顺序降级。
     - selection_policy="order"（默认）：保留手动 order 顺序，跳过 quota 状态为 cooling/exhausted 的候选，
       将近期探活失败（unverified）排在健康/未知余额之后；未知余额可用且不虚构。
-    - selection_policy="quota"：优先按 herdr_quota.route() 的能力门槛、额度、优先级与权重排序。
+    - selection_policy="quota"（显式严格模式）：仅从 herdr_quota.route() 合格候选中按路由顺序选择，
+      配置/路由不可用或无合格候选时 fail closed，绝不回退手动 order 或减弱任务难度。
     返回 (candidate, commands)。
     """
-    quota_mod, quota_cfg, quota_store, observations = _load_quota_context(quota_config_path, quota_state_path)
+    if selection_policy not in ("order", "quota"):
+        logger.error(f"[SELECT] 未知候选选择策略 [{selection_policy}]，fail closed。")
+        return None, None
+
+    quota_mod, quota_cfg, quota_store, observations, quota_err = _load_quota_context(quota_config_path, quota_state_path)
     excluded_set = {str(x).lower() for x in exclude_ids if x}
     now = time.time()
 
     eligible: list[tuple[tuple[Any, ...], dict[str, Any], dict[str, Any], Optional[dict[str, Any]], str]] = []
     quota_rank: dict[str, int] = {}
     quota_reasons: dict[str, str] = {}
-    if selection_policy == "quota" and quota_mod and quota_cfg:
+    routed: dict[str, Any] = {}
+    if selection_policy == "quota":
+        if not quota_mod or not quota_cfg or quota_err:
+            logger.error(
+                f"[SELECT] 显式 quota 策略不可用（{quota_err or '未找到有效的 quota_config'}），"
+                "不回退手动顺序，不减弱任务难度，返回无可用候选。"
+            )
+            return None, None
         try:
             routed = quota_mod.route(quota_cfg, observations, task, difficulty, now=now)
             for idx, item in enumerate(routed.get("candidates", [])):
                 quota_rank[item["reference"]] = idx
                 quota_reasons[item["reference"]] = item.get("reason", "")
         except Exception as exc:
-            logger.warning(f"[SELECT] herdr-quota 路由预演失败，回退手动顺序: {exc}")
+            logger.error(f"[SELECT] 显式 quota 路由失败（{exc}），不回退手动顺序，不减弱任务难度，返回无可用候选。")
+            return None, None
+        if not quota_rank:
+            logger.error(
+                f"[SELECT] 显式 quota 策略无合格候选（task={task}, difficulty={difficulty}），"
+                "不回退手动顺序，不减弱任务难度。"
+            )
+            return None, None
 
     for cand in sorted([c for c in candidates if c.get("enabled", True)], key=lambda c: c.get("order", 999)):
         cid = str(cand.get("id", ""))
@@ -945,12 +1001,16 @@ def select_backup_cli(
                 continue
 
         order_val = cand.get("order", 999)
-        if selection_policy == "quota" and qref and qref in quota_rank:
-            sort_key = (0, quota_rank[qref], order_val)
+        if selection_policy == "quota":
+            if not qref or qref not in quota_rank:
+                rej_reason = _quota_rejection_reason(quota_mod, quota_cfg, routed, cand)
+                logger.info(
+                    f"[SELECT] 跳过候选 [{cid}]（显式 quota 模式拒绝/未入选: {rej_reason}；"
+                    "不回退手动顺序，不减弱难度）。"
+                )
+                continue
+            sort_key = (quota_rank[qref], order_val)
             rationale = f"quota路由位次#{quota_rank[qref] + 1}; {quota_reasons.get(qref, f'state={qstate}')}"
-        elif selection_policy == "quota":
-            sort_key = (1, qstate == "unverified", order_val)
-            rationale = f"未入quota池，按手动order={order_val}兜底; quota_state={qstate}"
         else:
             sort_key = (qstate == "unverified", order_val)
             rationale = f"手动order={order_val}; quota_state={qstate}（未知余额不虚构）"
@@ -971,7 +1031,10 @@ def select_backup_cli(
             return cand, commands
         logger.warning(f"[SELECT] 候选 [{cid}] 不可用，顺序降级到下一个...")
 
-    logger.error("[SELECT] 所有可用候选均不可用，无法完成 failover 接替。")
+    if selection_policy == "quota":
+        logger.error(f"[SELECT] 显式 quota 策略下无合格可用候选（task={task}, difficulty={difficulty}），无法完成 failover 接替。")
+    else:
+        logger.error("[SELECT] 所有可用候选均不可用，无法完成 failover 接替。")
     return None, None
 
 
@@ -1472,7 +1535,7 @@ def cmd_config(args: argparse.Namespace) -> int:
     # show
     cfg, source = load_candidate_config()
     policy = cfg.get("selection_policy", "order")
-    quota_mod, quota_cfg, _, observations = _load_quota_context()
+    quota_mod, quota_cfg, _, observations, _ = _load_quota_context()
     now = time.time()
     safe_print(f"候选配置 (source={source}, schema_version={cfg.get('schema_version')}, selection_policy={policy}):")
     if getattr(args, "json", False):
@@ -1554,7 +1617,8 @@ def cmd_start(args: argparse.Namespace) -> int:
             daemon_cmd_args.extend(["--log-file", log_file])
         script_abs = os.path.abspath(__file__)
         python_bin = sys.executable
-        cmd = [python_bin, script_abs, *daemon_cmd_args]
+        py_flags = ["-B"] if sys.dont_write_bytecode else []
+        cmd = [python_bin, *py_flags, script_abs, *daemon_cmd_args]
         if sys.platform.startswith("win32"):
             CREATE_NO_WINDOW = 0x08000000
             proc = subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1959,7 +2023,7 @@ def _run_failover_loop(args, herdr_cmd, final_coord, coord_pane_id, group, log_f
                                 f"[RECOVERY_DETECTED] 临时主控 [{backup_cli_info.get('name')}] 额度耗尽 ({b_event['reason']})，"
                                 "且存在已登记任务，记录冷却并切换下一个候选..."
                             )
-                            quota_mod, quota_cfg, quota_store, _ = _load_quota_context(
+                            quota_mod, quota_cfg, quota_store, _, _ = _load_quota_context(
                                 getattr(args, "quota_config", None), getattr(args, "quota_state", None),
                             )
                             matched_prof, _ = _match_quota_profile(

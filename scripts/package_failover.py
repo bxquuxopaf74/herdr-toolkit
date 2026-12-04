@@ -13,8 +13,9 @@ skills/herdr-failover/scripts/ 下，使 cc-switch 云同步到其他主机后�
 4. 校验可重定位启动器存在。
 
 用法：
-    python3 scripts/package_failover.py          # 生成 + 校验
-    python3 scripts/package_failover.py --check  # 仅校验（CI/测试用）
+    python3 scripts/package_failover.py                # 生成 + 校验
+    python3 scripts/package_failover.py --check        # 仅校验（CI/测试用）
+    python3 scripts/package_failover.py --clean-cache  # 仅安全清理可识别的 Python 字节码缓存
 """
 
 from __future__ import annotations
@@ -29,7 +30,8 @@ ROOT = Path(__file__).resolve().parent.parent
 CORE = ROOT / "core"
 SKILL_DIR = ROOT / "skills" / "herdr-failover"
 SCRIPTS_DIR = SKILL_DIR / "scripts"
-WATCH_COPY = ROOT / "skills" / "herdr-watch" / "scripts" / "herdr_watch.py"
+WATCH_SKILL_DIR = ROOT / "skills" / "herdr-watch"
+WATCH_COPY = WATCH_SKILL_DIR / "scripts" / "herdr_watch.py"
 
 # 单源 -> 副本映射
 COPIES: dict[str, str] = {
@@ -79,7 +81,41 @@ def _looks_sensitive(path: Path) -> list[str]:
     return hits
 
 
+def _is_pure_bytecode_cache(path: Path) -> bool:
+    """仅当条目为纯 Python 字节码缓存（__pycache__ 且内部仅含 .pyc/.pyo，或单个 .pyc/.pyo 文件）时返回 True。"""
+    if path.is_symlink():
+        return False
+    if path.is_file():
+        return path.suffix.lower() in (".pyc", ".pyo")
+    if path.is_dir() and path.name == "__pycache__":
+        for child in path.rglob("*"):
+            if child.is_symlink():
+                return False
+            if child.is_file() and child.suffix.lower() not in (".pyc", ".pyo"):
+                return False
+        return True
+    return False
+
+
+def clean_bytecode_caches() -> list[Path]:
+    """安全清理 skills 同步目录中可识别的纯 Python 字节码缓存（绝不删除日志、状态或未知文件）。"""
+    removed: list[Path] = []
+    for base in (SKILL_DIR, WATCH_SKILL_DIR):
+        if not base.exists():
+            continue
+        for p in sorted(base.rglob("*"), reverse=True):
+            if _is_pure_bytecode_cache(p):
+                if p.is_dir():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink()
+                removed.append(p)
+                print(f"[CLEAN] 已清理字节码缓存: {p.relative_to(ROOT)}")
+    return removed
+
+
 def generate() -> None:
+    clean_bytecode_caches()
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     for src_name, dst_name in COPIES.items():
         src = CORE / src_name
@@ -95,6 +131,7 @@ def generate() -> None:
 
 def check() -> int:
     errors: list[str] = []
+    cache_hits: list[Path] = []
 
     # 1. 副本一致性
     for src_name, dst_name in COPIES.items():
@@ -118,18 +155,31 @@ def check() -> int:
         if not p.exists():
             errors.append(f"可重定位启动器缺失: {p}")
 
-    # 3. 泄漏扫描：skills 同步包只允许白名单文件
+    # 3. 泄漏扫描：skills 同步包只允许白名单文件（严格拒绝缓存/日志等无关文件）
     for top in SKILL_DIR.iterdir():
         if top.name not in ALLOWED_TOP_LEVEL:
             errors.append(f"skills/herdr-failover 存在非白名单文件: {top.name}")
+            if _is_pure_bytecode_cache(top):
+                cache_hits.append(top)
     for sp in SCRIPTS_DIR.iterdir():
         if sp.name not in ALLOWED_SCRIPTS:
             errors.append(f"skills/herdr-failover/scripts 存在非白名单文件: {sp.name}")
+            if _is_pure_bytecode_cache(sp):
+                cache_hits.append(sp)
+    watch_scripts_dir = WATCH_SKILL_DIR / "scripts"
+    if watch_scripts_dir.is_dir():
+        for wp in watch_scripts_dir.iterdir():
+            if wp.name != "herdr_watch.py":
+                errors.append(f"skills/herdr-watch/scripts 存在非白名单文件: {wp.name}")
+                if _is_pure_bytecode_cache(wp):
+                    cache_hits.append(wp)
     refs_dir = SKILL_DIR / "references"
     if refs_dir.is_dir():
         for rp in refs_dir.iterdir():
             if rp.name not in ALLOWED_REFERENCES:
                 errors.append(f"skills/herdr-failover/references 存在非白名单文件: {rp.name}")
+                if _is_pure_bytecode_cache(rp):
+                    cache_hits.append(rp)
     else:
         errors.append("skills/herdr-failover/references 缺失（应有 references/manual.md）")
 
@@ -144,6 +194,12 @@ def check() -> int:
         print("[FAIL] 打包校验未通过：")
         for e in errors:
             print(f"  - {e}")
+        if cache_hits:
+            print(
+                "\n[HINT] 检测到 Python 字节码缓存（例如使用未带 -B 的旧启动器执行所致）。\n"
+                "       打包检查继续严格拒绝缓存文件；可运行以下命令仅安全清理可识别缓存后重检：\n"
+                "         python3 scripts/package_failover.py --clean-cache && python3 scripts/package_failover.py --check"
+            )
         return 1
 
     print("[OK] 打包校验通过：副本与单源一致，启动器齐备，无密钥/令牌/session/state/log 泄漏。")
@@ -153,8 +209,12 @@ def check() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Herdr Failover 打包与校验")
     parser.add_argument("--check", action="store_true", help="仅校验（不生成）")
+    parser.add_argument("--clean-cache", action="store_true", help="仅安全清理 skills 中的纯 Python 字节码缓存")
     args = parser.parse_args()
 
+    if args.clean_cache:
+        clean_bytecode_caches()
+        return 0
     if args.check:
         return check()
     generate()

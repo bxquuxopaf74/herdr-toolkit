@@ -33,5 +33,5 @@ echo         cc-switch 仅负责 Skill 分发，不保证安装 Python/Herdr/凭
 exit /b 2
 
 :run
-%PY_CMD% "%SCRIPT_DIR%herdr_quota.py" %*
+%PY_CMD% -B "%SCRIPT_DIR%herdr_quota.py" %*
 exit /b %ERRORLEVEL%

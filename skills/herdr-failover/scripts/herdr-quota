@@ -18,4 +18,4 @@ if [ -z "$PYTHON" ]; then
     exit 2
 fi
 
-exec "$PYTHON" "$SCRIPT_DIR/herdr_quota.py" "$@"
+exec "$PYTHON" -B "$SCRIPT_DIR/herdr_quota.py" "$@"

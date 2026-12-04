@@ -739,12 +739,14 @@ class TestRelocatableRuntime(unittest.TestCase):
         for name in ("herdr-failover", "herdr-quota"):
             bash_launcher = (TOOLKIT_ROOT / "skills" / "herdr-failover" / "scripts" / name).read_text()
             self.assertIn("BASH_SOURCE", bash_launcher)
+            self.assertIn(" -B ", bash_launcher)
             bash_code = "\n".join(l for l in bash_launcher.splitlines() if not l.strip().startswith("#"))
             self.assertNotIn("/home/", bash_code)
             self.assertNotIn("C:\\Users", bash_code)
             cmd_launcher = (TOOLKIT_ROOT / "skills" / "herdr-failover" / "scripts" / f"{name}.cmd").read_text()
             self.assertIn("%~dp0", cmd_launcher)
             self.assertIn("py -3", cmd_launcher)
+            self.assertIn(" -B ", cmd_launcher)
             cmd_code = "\n".join(l for l in cmd_launcher.splitlines() if not l.strip().lower().startswith("rem"))
             self.assertNotIn("C:\\Users\\20636", cmd_code)
             self.assertNotIn("Y:\\", cmd_code)
@@ -776,24 +778,80 @@ class TestRelocatableRuntime(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="failover-migrate-")
         try:
             dest = Path(tmp) / "herdr-failover"
-            shutil.copytree(TOOLKIT_ROOT / "skills" / "herdr-failover", dest)
+            shutil.copytree(
+                TOOLKIT_ROOT / "skills" / "herdr-failover", dest,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
             launcher = dest / "scripts" / "herdr-failover"
             r = subprocess.run([str(launcher), "--help"], capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("herdr-failover", r.stdout)
             r2 = subprocess.run([str(launcher), "ps"], capture_output=True, text=True, timeout=30)
             self.assertEqual(r2.returncode, 0, r2.stderr)
-            # 迁移后 config show 也应可用（模板随包分发）
+            # 迁移后 config show 也应可用（模板随包分发，且触发 herdr_watch/herdr_quota 模块 import）
             r3 = subprocess.run([str(launcher), "config", "show"], capture_output=True, text=True, timeout=30)
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertIn("gpt-6.2-sol", r3.stdout)
             quota_launcher = dest / "scripts" / "herdr-quota"
-            if quota_launcher.exists():
-                rq = subprocess.run([str(quota_launcher), "--help"], capture_output=True, text=True, timeout=30)
-                self.assertEqual(rq.returncode, 0, rq.stderr)
-                rq2 = subprocess.run([str(quota_launcher), "diagnose"], capture_output=True, text=True, timeout=30)
-                self.assertIn(rq2.returncode, (0, 1))
-                self.assertIn("gemini-4-hydrogen-low", rq2.stdout)
+            rq = subprocess.run([str(quota_launcher), "--help"], capture_output=True, text=True, timeout=30)
+            self.assertEqual(rq.returncode, 0, rq.stderr)
+            rq2 = subprocess.run(
+                [str(quota_launcher), "--config", str(dest / "scripts" / "quota_config.template.json"),
+                 "--state", str(Path(tmp) / "nonexistent.sqlite3"),
+                 "route", "--dry-run", "--task", "implement", "--difficulty", "standard"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertIn(rq2.returncode, (0, 1), rq2.stderr)
+            self.assertIn("candidates", rq2.stdout)
+            rq3 = subprocess.run([str(quota_launcher), "diagnose"], capture_output=True, text=True, timeout=30)
+            self.assertIn(rq3.returncode, (0, 1))
+            self.assertIn("gemini-4-hydrogen-low", rq3.stdout)
+            # 随包启动器运行后不得产生 __pycache__ 或 .pyc
+            self.assertEqual(list(dest.rglob("__pycache__")), [])
+            self.assertEqual(list(dest.rglob("*.pyc")), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_clean_bundle_smoke_launchers_then_package_check(self):
+        """干净包副本先执行随包 quota/failover（含 import 的子命令），再执行 package_failover.py --check 仍须通过。"""
+        tmp = tempfile.mkdtemp(prefix="toolkit-smoke-")
+        try:
+            tk = Path(tmp) / "toolkit"
+            shutil.copytree(TOOLKIT_ROOT / "core", tk / "core", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            shutil.copytree(TOOLKIT_ROOT / "scripts", tk / "scripts", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            shutil.copytree(TOOLKIT_ROOT / "skills", tk / "skills", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+            failover_bin = tk / "skills" / "herdr-failover" / "scripts" / "herdr-failover"
+            quota_bin = tk / "skills" / "herdr-failover" / "scripts" / "herdr-quota"
+
+            r1 = subprocess.run([str(failover_bin), "config", "show"], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            r2 = subprocess.run(
+                [str(quota_bin), "--config", str(tk / "skills" / "herdr-failover" / "scripts" / "quota_config.template.json"),
+                 "--state", str(Path(tmp) / "smoke.sqlite3"),
+                 "route", "--dry-run", "--task", "read", "--difficulty", "light"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertIn(r2.returncode, (0, 1), r2.stderr)
+            r3 = subprocess.run([sys.executable, str(tk / "scripts" / "package_failover.py"), "--check"],
+                                capture_output=True, text=True, timeout=30)
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertEqual(list((tk / "skills").rglob("__pycache__")), [])
+
+            # 校验 --check 严格拒绝 __pycache__ 并给出安全清理提示，--clean-cache 仅清缓存不删非缓存文件
+            cache_dir = tk / "skills" / "herdr-failover" / "scripts" / "__pycache__"
+            cache_dir.mkdir()
+            (cache_dir / "dummy.cpython-312.pyc").write_bytes(b"pyc")
+            r4 = subprocess.run([sys.executable, str(tk / "scripts" / "package_failover.py"), "--check"],
+                                capture_output=True, text=True, timeout=30)
+            self.assertEqual(r4.returncode, 1)
+            self.assertIn("--clean-cache", r4.stdout)
+            r5 = subprocess.run([sys.executable, str(tk / "scripts" / "package_failover.py"), "--clean-cache"],
+                                capture_output=True, text=True, timeout=30)
+            self.assertEqual(r5.returncode, 0, r5.stderr)
+            r6 = subprocess.run([sys.executable, str(tk / "scripts" / "package_failover.py"), "--check"],
+                                capture_output=True, text=True, timeout=30)
+            self.assertEqual(r6.returncode, 0, r6.stdout + r6.stderr)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1027,6 +1085,80 @@ class TestFailoverQuotaIntegration(unittest.TestCase):
                 quota_state_path=self.qdb_path,
             )
         self.assertEqual(sel["id"], "agy-neon")
+
+    def test_quota_policy_never_falls_back_to_rejected_or_unrouted_candidates(self):
+        """显式 quota 模式：eligible 不可用/失败时绝不回退或探活被拒绝（能力不足/停用/保留额度）或未入选候选。"""
+        custom_qcfg = json.loads(self.qcfg_path.read_text(encoding="utf-8"))
+        for p in custom_qcfg["profiles"]:
+            if p["id"] == "agy-carbon-high":
+                p["enabled"] = False
+        custom_path = self.root / "quota_strict.json"
+        custom_path.write_text(json.dumps(custom_qcfg), encoding="utf-8")
+
+        # codex-local 低于 20% 保留线 -> non-complex 被保留，而我们测试 difficulty="complex" 下唯一 eligible(codex) 探活失败：
+        # 其余候选分别是：能力不足(hydrogen-low)、停用(agy-carbon)、未在 quota_config 中(pi)。
+        candidates = [
+            _cand("agy-light", "agy", "gemini-4-hydrogen-low", None, "low", True, 1),
+            _cand("agy", "agy", "gemini-4-carbon-high", None, "high", True, 2),
+            _cand("pi", "pi", "claude-opus-4-6-thinking", "gemini", "high", True, 3),
+            _cand("codex", "codex", "gpt-6.2-sol", "custom", "high", True, 4),
+        ]
+        probed = []
+        def fail_probe(binary, args, name, logger=None):
+            probed.append(name)
+            return False
+
+        with mock.patch.object(self.quota, "find_cli_executable", side_effect=lambda c: c), \
+             mock.patch.object(f, "probe_cli_with_nonce", side_effect=fail_probe):
+            sel, cmds = f.select_backup_cli(
+                candidates, "cby", logging.getLogger("t"),
+                selection_policy="quota",
+                quota_config_path=custom_path,
+                quota_state_path=self.qdb_path,
+                task="implement",
+                difficulty="complex",
+            )
+        self.assertIsNone(sel)
+        self.assertIsNone(cmds)
+        # 只探活了 eligible 的 codex；绝不探活能力不足/停用/未入选候选！
+        self.assertEqual(probed, ["codex"])
+
+        # 再测 standard 难度下 codex 因 pool<=20 被 reserved-for-complex 拒绝，且所有其他候选不匹配或不可用 -> 绝不探活 codex！
+        self.store.record(self.quota.find_profile(self.qcfg, "cxd:gpt-6.2-sol"), "pool", "day", remaining=15, source="manual")
+        probed.clear()
+        standard_cands = [
+            _cand("codex", "codex", "gpt-6.2-sol", "custom", "high", True, 1),
+            _cand("pi", "pi", "claude-opus-4-6-thinking", "gemini", "high", True, 2),
+        ]
+        with mock.patch.object(self.quota, "find_cli_executable", side_effect=lambda c: c), \
+             mock.patch.object(f, "probe_cli_with_nonce", side_effect=fail_probe):
+            sel2, cmds2 = f.select_backup_cli(
+                standard_cands, "cby", logging.getLogger("t"),
+                selection_policy="quota",
+                quota_config_path=custom_path,
+                quota_state_path=self.qdb_path,
+                task="implement",
+                difficulty="standard",
+            )
+        self.assertIsNone(sel2)
+        self.assertIsNone(cmds2)
+        self.assertEqual(probed, [])
+
+    def test_quota_policy_fails_closed_when_config_unavailable(self):
+        """显式 quota 模式下若 quota_config 不可用，直接 fail closed，不回退手动顺序。"""
+        missing_cfg = self.root / "missing_quota.json"
+        probed = []
+        with mock.patch.object(f, "probe_cli_with_nonce", side_effect=lambda *a, **k: probed.append(a[2]) or True):
+            sel, cmds = f.select_backup_cli(
+                [_cand("agy", "agy", "gemini-4-carbon-high", None, "high", True, 1)],
+                "codex", logging.getLogger("t"),
+                selection_policy="quota",
+                quota_config_path=missing_cfg,
+                quota_state_path=self.qdb_path,
+            )
+        self.assertIsNone(sel)
+        self.assertIsNone(cmds)
+        self.assertEqual(probed, [])
         self.assertEqual(probed, ["agy-neon"])
 
     def test_quota_policy_routes_complex_with_confirmed_balance_priority(self):
@@ -1054,6 +1186,80 @@ class TestFailoverQuotaIntegration(unittest.TestCase):
                 quota_state_path=self.qdb_path,
             )
         self.assertEqual(sel["id"], "agy-neon")
+
+    def test_quota_policy_never_falls_back_to_rejected_or_unrouted_candidates(self):
+        """显式 quota 模式：eligible 不可用/失败时绝不回退或探活被拒绝（能力不足/停用/保留额度）或未入选候选。"""
+        custom_qcfg = json.loads(self.qcfg_path.read_text(encoding="utf-8"))
+        for p in custom_qcfg["profiles"]:
+            if p["id"] == "agy-carbon-high":
+                p["enabled"] = False
+        custom_path = self.root / "quota_strict.json"
+        custom_path.write_text(json.dumps(custom_qcfg), encoding="utf-8")
+
+        # codex-local 低于 20% 保留线 -> non-complex 被保留，而我们测试 difficulty="complex" 下唯一 eligible(codex) 探活失败：
+        # 其余候选分别是：能力不足(hydrogen-low)、停用(agy-carbon)、未在 quota_config 中(pi)。
+        candidates = [
+            _cand("agy-light", "agy", "gemini-4-hydrogen-low", None, "low", True, 1),
+            _cand("agy", "agy", "gemini-4-carbon-high", None, "high", True, 2),
+            _cand("pi", "pi", "claude-opus-4-6-thinking", "gemini", "high", True, 3),
+            _cand("codex", "codex", "gpt-6.2-sol", "custom", "high", True, 4),
+        ]
+        probed = []
+        def fail_probe(binary, args, name, logger=None):
+            probed.append(name)
+            return False
+
+        with mock.patch.object(self.quota, "find_cli_executable", side_effect=lambda c: c), \
+             mock.patch.object(f, "probe_cli_with_nonce", side_effect=fail_probe):
+            sel, cmds = f.select_backup_cli(
+                candidates, "cby", logging.getLogger("t"),
+                selection_policy="quota",
+                quota_config_path=custom_path,
+                quota_state_path=self.qdb_path,
+                task="implement",
+                difficulty="complex",
+            )
+        self.assertIsNone(sel)
+        self.assertIsNone(cmds)
+        # 只探活了 eligible 的 codex；绝不探活能力不足/停用/未入选候选！
+        self.assertEqual(probed, ["codex"])
+
+        # 再测 standard 难度下 codex 因 pool<=20 被 reserved-for-complex 拒绝，且所有其他候选不匹配或不可用 -> 绝不探活 codex！
+        self.store.record(self.quota.find_profile(self.qcfg, "cxd:gpt-6.2-sol"), "pool", "day", remaining=15, source="manual")
+        probed.clear()
+        standard_cands = [
+            _cand("codex", "codex", "gpt-6.2-sol", "custom", "high", True, 1),
+            _cand("pi", "pi", "claude-opus-4-6-thinking", "gemini", "high", True, 2),
+        ]
+        with mock.patch.object(self.quota, "find_cli_executable", side_effect=lambda c: c), \
+             mock.patch.object(f, "probe_cli_with_nonce", side_effect=fail_probe):
+            sel2, cmds2 = f.select_backup_cli(
+                standard_cands, "cby", logging.getLogger("t"),
+                selection_policy="quota",
+                quota_config_path=custom_path,
+                quota_state_path=self.qdb_path,
+                task="implement",
+                difficulty="standard",
+            )
+        self.assertIsNone(sel2)
+        self.assertIsNone(cmds2)
+        self.assertEqual(probed, [])
+
+    def test_quota_policy_fails_closed_when_config_unavailable(self):
+        """显式 quota 模式下若 quota_config 不可用，直接 fail closed，不回退手动顺序。"""
+        missing_cfg = self.root / "missing_quota.json"
+        probed = []
+        with mock.patch.object(f, "probe_cli_with_nonce", side_effect=lambda *a, **k: probed.append(a[2]) or True):
+            sel, cmds = f.select_backup_cli(
+                [_cand("agy", "agy", "gemini-4-carbon-high", None, "high", True, 1)],
+                "codex", logging.getLogger("t"),
+                selection_policy="quota",
+                quota_config_path=missing_cfg,
+                quota_state_path=self.qdb_path,
+            )
+        self.assertIsNone(sel)
+        self.assertIsNone(cmds)
+        self.assertEqual(probed, [])
 
     def test_backup_exhausted_switches_only_with_registered_tasks(self):
         # 1) With registered tasks: backup pane goes clean -> quota exhausted -> switches to next candidate.
