@@ -756,9 +756,12 @@ class TestRelocatableRuntime(unittest.TestCase):
         self.assertIn("herdr_quota.py", bin_quota_cmd)
 
     def test_cmd_launcher_documents_prerequisites(self):
-        cmd_launcher = (TOOLKIT_ROOT / "skills" / "herdr-failover" / "scripts" / "herdr-failover.cmd").read_text()
-        self.assertIn("Python 3.9", cmd_launcher)
-        self.assertIn("cc-switch 仅负责 Skill 分发", cmd_launcher)
+        scripts = TOOLKIT_ROOT / "skills" / "herdr-failover" / "scripts"
+        for name in ("herdr-failover.cmd", "herdr-quota.cmd"):
+            with self.subTest(launcher=name):
+                cmd_launcher = (scripts / name).read_text(encoding="ascii")
+                self.assertIn("Python 3.9", cmd_launcher)
+                self.assertIn("cc-switch distributes the skill files only", cmd_launcher)
 
     def test_windows_build_start_command_quoting(self):
         with mock.patch("herdr_failover.sys.platform", "win32"):
